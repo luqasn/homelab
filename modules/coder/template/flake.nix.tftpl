@@ -565,14 +565,53 @@
               # hide it from x11vnc (and from anything else that connects).
               PrivateTmp       = false;
             };
+            # Never give up restarting: this unit IS the Browser app tab, so a
+            # crash loop must keep retrying rather than leave the dashboard
+            # proxying 6080 into nothing (Coder renders that as "502 Bad
+            # Gateway ... connect tcp <vm>:6080: connection was refused" until
+            # someone restarts the unit by hand). 0 disables the start rate
+            # limit; it belongs to [Unit], hence the unit-level option rather
+            # than serviceConfig.
+            startLimitIntervalSec = 0;
             script = ''
               set -eu
               mkdir -p "$HOME/.pi/browser-desktop"
 
+              # Xvfb refuses to start while a lock file for :99 exists ("Server
+              # is already active for display 99"), so a restart whose previous
+              # instance died without cleaning up becomes a crash loop. systemd
+              # tears down the old cgroup before restarting, so a lock whose PID
+              # is gone is stale and must be removed; a lock whose PID is alive
+              # must NOT be — stealing the socket from a running server would
+              # leave it reachable by nobody.
+              if [ -e /tmp/.X99-lock ]; then
+                lock_pid=$(head -n 1 /tmp/.X99-lock 2>/dev/null | tr -cd '0-9')
+                lock_comm=$(cat "/proc/$lock_pid/comm" 2>/dev/null || true)
+                lock_state=
+                if [ -r "/proc/$lock_pid/stat" ]; then
+                  read -r _ _ lock_state _ < "/proc/$lock_pid/stat" || true
+                fi
+                # Neither the PID alone (it can be recycled after a crash) nor a
+                # matching comm (a zombie keeps its comm, and its socket) proves
+                # a *running* X server. Only a non-zombie Xvfb counts; anything
+                # else is a stale lock that would otherwise wedge the unit until
+                # someone cleans /tmp by hand.
+                if [ -n "$lock_pid" ] && [ "$lock_comm" = "Xvfb" ] && [ "$lock_state" != "Z" ] && kill -0 "$lock_pid" 2>/dev/null; then
+                  echo "display :99 is held by a live X server (pid $lock_pid); refusing to steal it" >&2
+                  exit 1
+                fi
+                rm -f /tmp/.X99-lock /tmp/.X11-unix/X99
+              fi
+
               # X server first: the browser, the VNC mirror and noVNC all need it.
               $${pkgs.xvfb}/bin/Xvfb :99 -screen 0 1440x900x24 -nolisten tcp &
+              xvfb_pid=$!
               for _ in $(seq 1 100); do
                 if [ -S /tmp/.X11-unix/X99 ]; then break; fi
+                if ! kill -0 "$xvfb_pid" 2>/dev/null; then
+                  echo "Xvfb exited before creating /tmp/.X11-unix/X99" >&2
+                  exit 1
+                fi
                 sleep 0.1
               done
 
@@ -595,17 +634,97 @@
               # app URL; the assets stay next to it, so their relative paths
               # resolve from the root.
               WEBROOT="$HOME/.pi/browser-web"
-              # `cp` from the store inherits its read-only modes, which would make
-              # the next start's `rm -rf` fail inside the frozen directories — so
-              # copy without preserving mode/ownership and keep the tree
-              # writable.
-              if [ -e "$WEBROOT" ]; then
-                chmod -R u+w "$WEBROOT" 2>/dev/null || true
-                rm -rf "$WEBROOT"
+              NOVNC_SRC=$${pkgs.novnc}/share/webapps/novnc
+              # Rebuild the web root only when it is missing or the noVNC build
+              # changed. A restart then does no file juggling at all, and if the
+              # rebuild did fail the previous (working) root stays in place
+              # instead of leaving the app pointing at nothing. The new tree is
+              # built beside it and swapped in with rename(2), so websockify can
+              # never serve a half-written one.
+              # `cp` from the store inherits its read-only modes, so copy without
+              # preserving mode/ownership — otherwise a later `rm -rf` of the old
+              # tree fails inside the frozen directories.
+              if [ ! -e "$WEBROOT/index.html" ] || [ "$(cat "$WEBROOT/.novnc-source" 2>/dev/null || true)" != "$NOVNC_SRC" ]; then
+                rm -rf "$WEBROOT.new"
+                mkdir -p "$WEBROOT.new"
+                cp -r --no-preserve=mode,ownership "$NOVNC_SRC"/. "$WEBROOT.new"/
+                cp "$WEBROOT.new/vnc.html" "$WEBROOT.new/index.html"
+
+                # MOBILE KEYBOARD
+                # noVNC deliberately does NOT focus its hidden input on tap: that
+                # would pop the on-screen keyboard up on every touch. Touch users
+                # are expected to open the control bar and press its keyboard
+                # button. That is invisible in practice — on a phone, tapping the
+                # browser's address bar inside the remote desktop therefore does
+                # nothing at all, because the phone never shows a keyboard.
+                # This shim focuses noVNC's hidden keyboard input on the first tap
+                # (inside the touch gesture, which is what mobile browsers require
+                # before they will raise the soft keyboard), and remembers an
+                # explicit "hide keyboard" press so dismissing it sticks. Gated on
+                # a coarse pointer, matching noVNC's own CSS for the button, so
+                # desktop browsers are unaffected.
+                cat > "$WEBROOT.new/mobile-keyboard.js" <<'MOBILEKEYBOARDJS'
+(function () {
+    if (!window.matchMedia || !window.matchMedia("(any-pointer: coarse)").matches) return;
+
+    function inputElem() { return document.getElementById("noVNC_keyboardinput"); }
+    function buttonElem() { return document.getElementById("noVNC_keyboard_button"); }
+
+    // Set when the user hides the keyboard with the control-bar button: taps must
+    // not immediately bring it back, or that button could never be used to hide
+    // it.
+    var hiddenByUser = false;
+
+    document.addEventListener("click", function (ev) {
+        var button = buttonElem();
+        if (!button || ev.target !== button) return;
+        // noVNC toggles the button state in its own click handler; read it after.
+        setTimeout(function () {
+            hiddenByUser = !button.classList.contains("noVNC_selected");
+        }, 0);
+    }, true);
+
+    document.addEventListener("touchstart", function (ev) {
+        var input = inputElem();
+        var button = buttonElem();
+        if (!input || !button) return;
+        if (hiddenByUser) return;
+        if (document.activeElement === input) return;
+        if (!document.documentElement.classList.contains("noVNC_connected")) return;
+
+        // Taps on noVNC's own chrome keep their meaning.
+        var target = ev.target;
+        var chrome = "#noVNC_control_bar_anchor, #noVNC_connect_dlg, #noVNC_transition, " +
+                     "#noVNC_clipboard, #noVNC_settings, #noVNC_power";
+        if (target && target.closest && target.closest(chrome)) return;
+
+        // Same thing noVNC's keyboard button does (UI.showVirtualKeyboard):
+        // focusing the hidden input inside the gesture is what raises the soft
+        // keyboard, and the input's own focus handler marks the control-bar
+        // button as active and stops clicks from stealing focus back.
+        input.focus();
+        try {
+            var end = input.value.length;
+            input.setSelectionRange(end, end);
+        } catch (err) {
+            /* unsupported on some mobile browsers */
+        }
+    }, { capture: true, passive: true });
+})();
+MOBILEKEYBOARDJS
+                sed -i 's|</body>|<script src="mobile-keyboard.js"></script></body>|' "$WEBROOT.new/index.html"
+                printf '%s\n' "$NOVNC_SRC" > "$WEBROOT.new/.novnc-source"
+                if [ -e "$WEBROOT" ]; then
+                  chmod -R u+w "$WEBROOT" 2>/dev/null || true
+                  rm -rf "$WEBROOT.old"
+                  mv "$WEBROOT" "$WEBROOT.old"
+                fi
+                mv "$WEBROOT.new" "$WEBROOT"
+                if [ -e "$WEBROOT.old" ]; then
+                  chmod -R u+w "$WEBROOT.old" 2>/dev/null || true
+                  rm -rf "$WEBROOT.old"
+                fi
               fi
-              mkdir -p "$WEBROOT"
-              cp -r --no-preserve=mode,ownership $${pkgs.novnc}/share/webapps/novnc/. "$WEBROOT"/
-              cp "$WEBROOT/vnc.html" "$WEBROOT/index.html"
 
               # VNC mirror of the framebuffer, then the HTML5 client Coder proxies.
               $${pkgs.x11vnc}/bin/x11vnc -display :99 -localhost -nopw -forever -shared -noxdamage -rfbport 5900 -quiet &
