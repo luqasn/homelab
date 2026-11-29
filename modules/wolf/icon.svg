@@ -1,0 +1,13 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="200" height="266" viewBox="0 0 200 266">
+  <!-- App icon shown in Moonlight clients (rasterised to PNG at build time,
+       see modules/wolf.nix). Chrome-ish logo, drawn from scratch: three
+       120-degree wedges with small gaps, blue hub. -->
+  <rect width="200" height="266" rx="16" fill="#202124"/>
+  <g transform="translate(100 133)">
+    <circle r="70" fill="#ffffff"/>
+    <path d="M -59.36 -37.09 A 70 70 0 0 1 59.36 -37.09 L 0 0 Z" fill="#EA4335"/>
+    <path d="M 61.81 -32.86 A 70 70 0 0 1 -2.44 69.96 L 0 0 Z" fill="#34A853"/>
+    <path d="M -2.44 69.96 A 70 70 0 0 1 -61.81 -32.86 L 0 0 Z" fill="#FBBC05"/>
+    <circle r="28" fill="#4285F4"/>
+  </g>
+</svg>

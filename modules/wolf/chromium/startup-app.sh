@@ -1,0 +1,45 @@
+#!/bin/bash
+# Started by base-app's /opt/gow/startup.sh for every streaming session.
+#
+# Wolf has already created a virtual Wayland display and exported
+# WAYLAND_DISPLAY/PULSE_SERVER; the per-client home directory is mounted at
+# /home/retro (so the Chromium profile persists across sessions).
+set -e
+
+source /opt/gow/bash-lib/utils.sh
+source /opt/gow/launch-comp.sh
+
+# Fedora ships the launcher as `chromium-browser` (the browser binary itself
+# lives in /usr/lib64/chromium-browser). Fall back to `chromium` in case the
+# package renames the wrapper again.
+chromium_bin="$(command -v chromium-browser || command -v chromium)"
+
+gow_log "[Chromium] Starting ${chromium_bin}"
+
+# `launcher` (base-app) wraps the command in Sway when RUN_SWAY is set: Wolf's
+# own compositor has no XWayland, and a real compositor in between handles
+# Chromium's popups/fullscreen/multi-window behaviour much better.
+#
+# Flags:
+#   --ozone-platform=wayland  render as a native Wayland client (no XWayland)
+#   --no-sandbox              Chromium's own sandbox needs privileges the Wolf
+#                             app container does not get (the Docker seccomp
+#                             profile blocks the namespace clone flags), so it
+#                             would refuse to start. The container is the
+#                             sandbox here; drop this flag and add
+#                             SecurityOpt=seccomp=unconfined to base_create_json
+#                             in modules/wolf.nix to run it sandboxed instead.
+#   --password-store=basic    no gnome-keyring/portal in the image, otherwise
+#                             Chromium blocks on a "choose password store" dialog
+#   --no-first-run/--no-default-browser-check
+#                             skip the first-run/default-browser prompts, the
+#                             profile is per Moonlight client anyway
+#
+# /dev/shm is the host's (the Wolf app container runs with IpcMode=host), so
+# Chromium's shared memory works without --disable-dev-shm-usage.
+launcher "$chromium_bin" \
+  --ozone-platform=wayland \
+  --no-sandbox \
+  --password-store=basic \
+  --no-first-run \
+  --no-default-browser-check
