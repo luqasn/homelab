@@ -16,9 +16,14 @@ FROM ${BASE_APP_IMAGE}
 USER root
 
 # Fedora's chromium package. It is not available in the base-app image and
-# GoW does not publish a chromium image, hence this derived image.
+# GoW does not publish a chromium image, hence this derived image. The check
+# fails the build if the launcher is missing (a silently chromium-less image
+# would leave every streaming session on an empty Sway desktop).
 RUN dnf install -y chromium \
-    && dnf clean all
+    && dnf clean all \
+    && chromium_bin="$(command -v chromium-browser || command -v chromium)" \
+    && test -n "$chromium_bin" \
+    && "$chromium_bin" --version
 
 # Startup script for the streaming session (see the file's own comments).
 COPY startup-app.sh /opt/gow/startup-app.sh

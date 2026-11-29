@@ -12,7 +12,11 @@ source /opt/gow/launch-comp.sh
 # Fedora ships the launcher as `chromium-browser` (the browser binary itself
 # lives in /usr/lib64/chromium-browser). Fall back to `chromium` in case the
 # package renames the wrapper again.
-chromium_bin="$(command -v chromium-browser || command -v chromium)"
+chromium_bin="$(command -v chromium-browser || command -v chromium || true)"
+if [ -z "$chromium_bin" ]; then
+  gow_log "[Chromium] No chromium binary found (looked for chromium-browser and chromium)"
+  exit 1
+fi
 
 gow_log "[Chromium] Starting ${chromium_bin}"
 
@@ -34,6 +38,15 @@ gow_log "[Chromium] Starting ${chromium_bin}"
 #   --no-first-run/--no-default-browser-check
 #                             skip the first-run/default-browser prompts, the
 #                             profile is per Moonlight client anyway
+#   --enable-logging=stderr   Chromium failures (EGL/GPU, Wayland, profile
+#                             permissions, ...) otherwise only land in a log
+#                             file inside the profile; with this they show up in
+#                             `docker logs WolfChromium_<session>`
+#
+# If the stream shows Sway's empty desktop (waybar at the top) instead of a
+# window, the browser exited: read `docker logs <container>` for the reason.
+# A browser that starts but paints a black window is usually a GPU problem —
+# try adding `--disable-gpu` here to confirm.
 #
 # /dev/shm is the host's (the Wolf app container runs with IpcMode=host), so
 # Chromium's shared memory works without --disable-dev-shm-usage.
@@ -42,4 +55,5 @@ launcher "$chromium_bin" \
   --no-sandbox \
   --password-store=basic \
   --no-first-run \
-  --no-default-browser-check
+  --no-default-browser-check \
+  --enable-logging=stderr
