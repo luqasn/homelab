@@ -20,6 +20,16 @@ fi
 
 gow_log "[Chromium] Starting ${chromium_bin}"
 
+# Every streaming session is a fresh container (so a new hostname), but
+# $HOME/.config/chromium is the persisted profile. If the previous session was
+# torn down while Chromium was running, it left its process-singleton lock
+# behind; Chromium then refuses to start ("The profile appears to be in use by
+# another Computer") and Sway keeps showing an empty desktop. Only one Chromium
+# runs against this profile at a time, so clearing the lock is safe.
+rm -f "$HOME/.config/chromium/SingletonLock" \
+      "$HOME/.config/chromium/SingletonSocket" \
+      "$HOME/.config/chromium/SingletonCookie"
+
 # `launcher` (base-app) wraps the command in Sway when RUN_SWAY is set: Wolf's
 # own compositor has no XWayland, and a real compositor in between handles
 # Chromium's popups/fullscreen/multi-window behaviour much better.
