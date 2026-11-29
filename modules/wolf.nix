@@ -23,8 +23,16 @@
 # Moonlight ports (opened below for completeness, the firewall is disabled on
 # elserver): 47984/tcp 47989/tcp 48010/tcp 47999/udp 48100/udp 48200/udp.
 #
-# Pairing a client: add this host in Moonlight, it displays a 4-digit PIN, then
-# open http://<host>:47989/pin/#<code> (Wolf logs the exact URL) and enter it.
+# Pairing a client: add this host in Moonlight; it shows a 4-digit PIN and keeps
+# waiting. Wolf logs the page for it, and the URL carries a per-attempt secret
+# after the `#` — that secret is what ties the PIN to the waiting request, so the
+# bare /pin/ page answers "key not found":
+#   journalctl -u docker-wolf -f | grep "Insert pin"
+#   -> Insert pin at http://192.168.1.9:47989/pin/#<secret>
+# Open that full URL (keep the #<secret>) and type the 4 digits. Every pairing
+# attempt generates a new secret and drops the previous one (a successful entry
+# also consumes it), so if the page says "key not found", re-read the latest log
+# line instead of reusing an old URL.
 # If the host has more than one address (VPN, container bridges), set
 # `wolf.internalIp` so Moonlight is told the LAN address.
 #
