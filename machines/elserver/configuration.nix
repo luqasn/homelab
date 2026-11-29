@@ -44,6 +44,7 @@ in
     ../../modules/coder/server.nix
     ../../modules/coder/power.nix
     ../../modules/coder/opencode-proxy.nix
+    ../../modules/wolf.nix
     # microvm.nix host: elserver can ALSO run Coder workspace VMs (not just
     # offsite-backup). The template's `microvm_host` coder_parameter lets a
     # user pick per workspace; the embedded provisioner (running here) SSHes
@@ -89,6 +90,20 @@ in
   # optionally on elserver itself (same module imported above). The per-workspace
   # `microvm_host` template parameter selects the host; default offsite-backup.
   coder.server.enable = true;
+
+  # Wolf: Moonlight streaming server with a Chromium app, so the browser can be
+  # used as a remote desktop from any Moonlight client. Encodes with the Intel
+  # iGPU (renderD128, same device Jellyfin uses) and keeps browser profiles in
+  # /var/lib/wolf/profile_data (see modules/wolf.nix). Mount that directory from
+  # its own ZFS dataset (zfs create ssd/data/wolf) if the browser profiles
+  # should not live on the root dataset; create the dataset before deploying.
+  wolf = {
+    enable = true;
+    # Moonlight clients are on the LAN; elserver also has a Tailscale address
+    # (userspace networking) and Docker bridges, so pin the advertised IP.
+    internalIp = config.common.internalIp;
+    chromium.enable = true;
+  };
 
   # elserver as an alternate microvm host. `eno1` is elserver's uplink (the
   # LAN workspace VMs NAT out through). microvm-host.nix also auto-authorises
