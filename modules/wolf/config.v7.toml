@@ -4,11 +4,11 @@
 #   src/moonlight-server/state/default/config.v7.toml
 # https://github.com/games-on-whales/wolf/blob/stable/src/moonlight-server/state/default/config.v7.toml
 #
-# Only the `[gstreamer]` section is kept here: modules/wolf.nix generates the
-# hostname, `config_version` (option `wolf.configVersion`) and `[[profiles]]`
-# itself and prepends them to this file. Re-sync this file whenever Wolf changes
-# the schema of its default config, and bump `wolf.configVersion` to match the
-# Wolf image tag at the same time.
+# Only the `[gstreamer]` section is kept here: render-config.py (run by
+# modules/wolf.nix) adds hostname, `config_version` (option `wolf.configVersion`)
+# and `[[profiles]]`, and trims the encoder lists according to `wolf.codecs`.
+# Re-sync this file whenever Wolf changes the schema of its default config, and
+# bump `wolf.configVersion` to match the Wolf image tag at the same time.
 #
 # Everything here is upstream default; edit `video_params`/`encoder_pipeline`
 # entries only if the Intel iGPU's encoder order needs pinning.

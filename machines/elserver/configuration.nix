@@ -103,6 +103,14 @@ in
     # (userspace networking) and Docker bridges, so pin the advertised IP.
     internalIp = config.common.internalIp;
     chromium.enable = true;
+    # The iGPU's HEVC/AV1 encoders are not usable through the container's VAAPI
+    # driver (Wolf logs "vah265enc: vaEndPicture: internal encoding error", the
+    # stream then dies with "lack of video traffic" on the client). Only offer
+    # H.264, which the Intel hardware encoder does support.
+    codecs = {
+      hevc = false;
+      av1 = false;
+    };
   };
 
   # elserver as an alternate microvm host. `eno1` is elserver's uplink (the
