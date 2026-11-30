@@ -34,6 +34,10 @@ in
     enable = true;
     inherit domain;
     nginx.enable = true;
+    # 3000 is Grafana's and 3010 Dawarich's port on elserver (Dawarich had to
+    # move off 3000 for the same reason). The module rewrites both Invidious'
+    # `port` setting and the nginx proxy_pass from this.
+    port = 3011;
 
     # Companion URL + shared key are added at runtime (generated below).
     extraSettingsFile = companionSettings;
