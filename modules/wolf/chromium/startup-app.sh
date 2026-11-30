@@ -20,12 +20,16 @@ fi
 
 gow_log "[Chromium] Starting ${chromium_bin}"
 
-# Every streaming session is a fresh container (so a new hostname), but
-# $HOME/.config/chromium is the persisted profile. If the previous session was
-# torn down while Chromium was running, it left its process-singleton lock
-# behind; Chromium then refuses to start ("The profile appears to be in use by
-# another Computer") and Sway keeps showing an empty desktop. Only one Chromium
-# runs against this profile at a time, so clearing the lock is safe.
+# Wolf gives every paired Moonlight client its own app state folder (a hash of
+# the client certificate), so this only touches the profile of the client that
+# starts this session; concurrent clients each have their own Chromium profile.
+#
+# Every session is also a fresh container (and therefore a new hostname): if the
+# previous session of this same client was torn down while Chromium was running,
+# the profile still holds its process-singleton lock and Chromium refuses to
+# start ("The profile appears to be in use by another Computer"), leaving Sway's
+# empty desktop. Only one Chromium can run against a given client's profile at a
+# time, so clearing the lock is safe.
 rm -f "$HOME/.config/chromium/SingletonLock" \
       "$HOME/.config/chromium/SingletonSocket" \
       "$HOME/.config/chromium/SingletonCookie"
