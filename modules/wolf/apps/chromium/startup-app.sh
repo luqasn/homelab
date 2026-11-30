@@ -4,6 +4,10 @@
 # Wolf has already created a virtual Wayland display and exported
 # WAYLAND_DISPLAY/PULSE_SERVER; the per-client home directory is mounted at
 # /home/retro (so the Chromium profile persists across sessions).
+#
+# If the browser exits immediately, its output is kept in the profile directory
+# (see the wrapper below), i.e. `dataDir/profile_data/<client>/Chromium/.chromium-launch.log`
+# on the host.
 set -e
 
 source /opt/gow/bash-lib/utils.sh
@@ -34,28 +38,23 @@ rm -f "$HOME/.config/chromium/SingletonLock" \
       "$HOME/.config/chromium/SingletonSocket" \
       "$HOME/.config/chromium/SingletonCookie"
 
-# `launcher` (base-app) wraps the command in Sway when RUN_SWAY is set: Wolf's
-# own compositor has no XWayland, and a real compositor in between handles
-# Chromium's popups/fullscreen/multi-window behaviour much better.
-#
-# It is launched through a small wrapper instead of directly: launch-comp.sh
-# appends `&& killall sway` to the app command, so only a *successful* app exit
-# ends the session. A crashed or killed browser would leave Sway's empty desktop
-# (waybar only, no way to start the browser again except the kitty terminal). The
-# wrapper stops Sway whatever the exit status, so Moonlight returns to the app
-# list and the browser can just be started again.
-wrapper=/tmp/launch-chromium
-cat > "$wrapper" <<EOF
+# launch-comp.sh appends `&& killall sway` to the app command, so only a
+# successful app exit would end the session; Wolf also removes the app container
+# (and with it `docker logs`) once the stream ends. This wrapper therefore stops
+# Sway whatever the exit status is and keeps a bounded copy of the app's output
+# in $HOME, which is the persisted per-client profile directory.
+export WOLF_APP_BIN="$chromium_bin"
+export WOLF_APP_NAME="chromium"
+wrapper=/tmp/launch-app
+cat > "$wrapper" <<'EOF'
 #!/bin/bash
-"$chromium_bin" \\
-  --ozone-platform=wayland \\
-  --no-sandbox \\
-  --password-store=basic \\
-  --no-first-run \\
-  --no-default-browser-check \\
-  --enable-logging=stderr
-status=\$?
-echo "[\$(date +'%Y-%m-%d %H:%M:%S')] [Chromium] exited with status \$status, stopping Sway"
+log="$HOME/.${WOLF_APP_NAME}-launch.log"
+if [ -f "$log" ] && [ "$(stat -c %s "$log")" -gt 2000000 ]; then
+  mv -f "$log" "$log.old"
+fi
+"$WOLF_APP_BIN" "$@" 2>&1 | tee -a "$log"
+status=${PIPESTATUS[0]}
+echo "[$(date +'%Y-%m-%d %H:%M:%S')] [$WOLF_APP_NAME] exited with status $status, stopping Sway"
 killall sway
 EOF
 chmod +x "$wrapper"
@@ -77,13 +76,19 @@ chmod +x "$wrapper"
 #   --enable-logging=stderr   Chromium failures (EGL/GPU, Wayland, profile
 #                             permissions, ...) otherwise only land in a log
 #                             file inside the profile; with this they show up in
-#                             `docker logs WolfChromium_<session>`
+#                             the launch log and `docker logs`
 #
 # If the stream shows Sway's empty desktop (waybar at the top) instead of a
-# window, the browser exited: read `docker logs <container>` for the reason.
-# A browser that starts but paints a black window is usually a GPU problem —
-# try adding `--disable-gpu` here to confirm.
+# window, the browser exited: read the launch log for the reason. A browser that
+# starts but paints a black window is usually a GPU problem — try adding
+# `--disable-gpu` here to confirm.
 #
 # /dev/shm is the host's (the Wolf app container runs with IpcMode=host), so
 # Chromium's shared memory works without --disable-dev-shm-usage.
-launcher "$wrapper"
+launcher "$wrapper" \
+  --ozone-platform=wayland \
+  --no-sandbox \
+  --password-store=basic \
+  --no-first-run \
+  --no-default-browser-check \
+  --enable-logging=stderr

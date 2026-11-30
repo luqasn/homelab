@@ -10,6 +10,10 @@
 # each client adds the source once:
 #   Add Invidious Source -> type the instance URL in the search field -> tap the
 #   "Custom Server" entry (https://invidious.internal.<domain> on elserver).
+#
+# If it exits immediately, its output is kept in the profile directory (see the
+# wrapper below), i.e. `dataDir/profile_data/<client>/PlasmaTube/.plasmatube-launch.log`
+# on the host.
 set -e
 
 source /opt/gow/bash-lib/utils.sh
@@ -23,16 +27,23 @@ fi
 
 gow_log "[PlasmaTube] Starting ${plasmatube_bin}"
 
-# Same wrapper as the Chromium app: launch-comp.sh appends `&& killall sway` to
-# the app command, so only a successful app exit would end the session. Stop Sway
-# whatever PlasmaTube's exit status is, so Moonlight returns to the app list and
-# the app can simply be started again.
-wrapper=/tmp/launch-plasmatube
-cat > "$wrapper" <<EOF
+# launch-comp.sh appends `&& killall sway` to the app command, so only a
+# successful app exit would end the session; Wolf also removes the app container
+# (and with it `docker logs`) once the stream ends. This wrapper therefore stops
+# Sway whatever the exit status is and keeps a bounded copy of the app's output
+# in $HOME, which is the persisted per-client profile directory.
+export WOLF_APP_BIN="$plasmatube_bin"
+export WOLF_APP_NAME="plasmatube"
+wrapper=/tmp/launch-app
+cat > "$wrapper" <<'EOF'
 #!/bin/bash
-"${plasmatube_bin}"
-status=\$?
-echo "[\$(date +'%Y-%m-%d %H:%M:%S')] [PlasmaTube] exited with status \$status, stopping Sway"
+log="$HOME/.${WOLF_APP_NAME}-launch.log"
+if [ -f "$log" ] && [ "$(stat -c %s "$log")" -gt 2000000 ]; then
+  mv -f "$log" "$log.old"
+fi
+"$WOLF_APP_BIN" "$@" 2>&1 | tee -a "$log"
+status=${PIPESTATUS[0]}
+echo "[$(date +'%Y-%m-%d %H:%M:%S')] [$WOLF_APP_NAME] exited with status $status, stopping Sway"
 killall sway
 EOF
 chmod +x "$wrapper"

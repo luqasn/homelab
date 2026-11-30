@@ -12,10 +12,22 @@ FROM ${BASE_APP_IMAGE}
 
 USER root
 
-# plasmatube pulls in the KF6/Qt6 stack; qt6-qtwayland is added explicitly
-# because the base image runs a Wayland session (Sway) with no XWayland, so a Qt
-# app without the wayland platform plugin cannot start at all.
-RUN dnf install -y plasmatube qt6-qtwayland \
+# - plasmatube pulls in the KF6/Qt6 stack itself.
+# - qt6-qtwayland: the base image runs a Wayland session (Sway) with no
+#   XWayland, so a Qt app without the wayland platform plugin cannot start.
+# - kf6-kdeclarative: provides the `org.kde.kquickcontrolsaddons` QML module
+#   that PlasmaTube's VideoPlayer.qml imports. Fedora's plasmatube package does
+#   not require it, and without it loading Main.qml fails ("Type VideoPlayer
+#   unavailable") and the app exits immediately.
+# - kf6-qqc2-desktop-style / breeze-icon-theme: Kirigami switches Qt Quick
+#   Controls to the `org.kde.desktop` style and falls back to Breeze icons;
+#   base-app has neither.
+RUN dnf install -y \
+        plasmatube \
+        qt6-qtwayland \
+        kf6-kdeclarative \
+        kf6-qqc2-desktop-style \
+        breeze-icon-theme \
     && dnf clean all \
     && test -x "$(command -v plasmatube)"
 
