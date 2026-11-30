@@ -1,13 +1,17 @@
-# Wolf (https://github.com/games-on-whales/wolf) — Moonlight game/app streaming
-# server, configured here to expose a Chromium app that can be streamed like a
-# virtual desktop.
+# Wolf (https://github.com/games-on-whales/wolf) — Moonlight streaming server
+# that exposes a list of apps (here: Chromium and PlasmaTube) as streamable
+# virtual desktops.
 #
 # Wolf itself runs as the container image upstream publishes (it needs the
 # Docker API to spawn one container per streaming session, access to the GPU
 # render node, and uinput/uhid for virtual gamepads). The apps it streams are
-# plain OCI images; GoW publishes Firefox/Steam/... but no Chromium, so
-# `wolf-chromium-image.service` builds one from their `base-app` image plus
-# Fedora's chromium (see ./wolf/chromium).
+# plain OCI images; GoW publishes Firefox/Steam/... but not the apps below, so
+# `wolf-<app>-image.service` builds one per app from their `base-app` image plus
+# the distro package, see ./wolf/apps/<app>.
+#
+# Every paired Moonlight client gets its own state folder (Wolf keys
+# `profile_data/` by a hash of the client certificate), so two clients can
+# stream different apps — or the same app with separate profiles — at once.
 #
 # Host layout (everything under `wolf.dataDir`, bind-mounted to /etc/wolf):
 #   cfg/config.toml     runtime config. Generated from this module (baseline
@@ -15,10 +19,10 @@
 #                       over from the file on disk, see ./wolf/seed-config.py.
 #   cfg/{key,cert}.pem  Wolf's TLS material for the Moonlight pairing protocol
 #   icons/              app icons served to Moonlight clients
-#   profile_data/       per client * per app home directories; for the Chromium
-#                       app that is the browser profile (bookmarks, logins, ...)
+#   images/             per-app rebuild stamps of the Chromium/PlasmaTube images
+#   profile_data/       per client * per app home directories (browser profile,
+#                       PlasmaTube's added source/subscriptions, ...)
 #   run/                Wayland + PulseAudio sockets shared with app containers
-#   chromium-image.rev  stamp of the Chromium image build (see below)
 #
 # Moonlight ports (opened below for completeness, the firewall is disabled on
 # elserver): 47984/tcp 47989/tcp 48010/tcp 47999/udp 48100/udp 48200/udp.
@@ -37,16 +41,22 @@
 # `wolf.internalIp` so Moonlight is told the LAN address.
 #
 # First start is slow: Wolf pulls its own image and base-app (~1.5 GiB) and
-# builds the Chromium image (dnf install chromium). Follow the progress with
-#   journalctl -u wolf-chromium-image -u docker-wolf -f
-# After editing ./wolf/chromium the image is rebuilt on the next switch. To also
-# pick up a new base-app/chromium from the registry, force a rebuild with:
-#   rm /var/lib/wolf/chromium-image.rev && systemctl restart wolf-chromium-image
+# builds one image per enabled app (dnf install ...). Follow the progress with
+#   journalctl -u 'wolf-*-image' -u docker-wolf -f
+# After editing ./wolf/apps/<app> that app's image is rebuilt on the next switch.
+# To also pick up a new base-app/package from the registry, force a rebuild with:
+#   rm /var/lib/wolf/images/<app>.rev && systemctl restart wolf-<app>-image
 #
 # "Lack of video traffic" on the client while audio plays means no encoded
 # frames were produced: check `journalctl -u docker-wolf` for the encoder Wolf
 # picked ("Using hevc encoder: va") and any GStreamer error, then trim the
 # advertised codecs with `wolf.codecs` (see those options).
+#
+# Adding an app: create ./wolf/apps/<name>/{Dockerfile,startup-app.sh} and an
+# icon, then set in the machine config
+#   wolf.apps.<name> = { enable = true; source = ./...; icon = ./...; title = "..."; };
+# (Chromium and PlasmaTube are pre-defined in `defaultApps` below, so there only
+# `wolf.apps.<name>.enable = true` is needed.)
 #
 # Storage: Docker defaults to overlay2 on top of elserver's ZFS root. That works
 # on current kernels, but if dockerd refuses to start because of the storage
@@ -63,31 +73,40 @@ let
   # `wolf.codecs`.
   baseToml = ./wolf/config.v7.toml;
 
-  chromiumApp = {
-    title = cfg.chromium.title;
-    # Relative to /etc/wolf (i.e. `wolf.dataDir` on the host), where preStart
-    # installs the rasterised icon.
-    icon_png_path = "icons/chromium.png";
+  # Apps known to this module; enabling one only needs
+  # `wolf.apps.<name>.enable = true` in the machine config.
+  defaultApps = {
+    chromium = {
+      title = "Chromium";
+      source = ./wolf/apps/chromium;
+      icon = ./wolf/apps/icons/chromium.svg;
+    };
+    plasmatube = {
+      title = "PlasmaTube";
+      source = ./wolf/apps/plasmatube;
+      icon = ./wolf/apps/icons/plasmatube.svg;
+    };
+  };
+
+  enabledApps = lib.filterAttrs (_: app: app.enable) cfg.apps;
+
+  appEntries = lib.mapAttrsToList (name: app: {
+    title = app.title;
     start_virtual_compositor = true;
     runner = {
       type = "docker";
-      name = "WolfChromium";
-      image = cfg.chromium.image;
+      name = "Wolf-${name}";
+      image = app.image;
       mounts = [ ];
       devices = [ ];
       ports = [ ];
-      env = [
-        # base-app starts Sway and runs the app inside it (see
-        # ./wolf/chromium/startup-app.sh); Wolf's own compositor has no XWayland.
-        "RUN_SWAY=1"
-        # Devices base-app's init scripts take group membership for.
-        "GOW_REQUIRED_DEVICES=/dev/input/event* /dev/dri/*"
-      ];
-      # Chromium wants shared memory (`IpcMode`) and may create network
-      # namespaces; the caps mirror the Firefox app from Wolf's default config.
+      env = app.env;
+      # Shared memory for the Wayland buffers (`IpcMode`) and the caps the GoW
+      # app images expect; DeviceCgroupRules are recomputed by Wolf at runtime.
       base_create_json = builtins.toJSON {
         HostConfig = {
           IpcMode = "host";
+          ExtraHosts = cfg.extraHosts;
           Privileged = false;
           CapAdd = [
             "NET_RAW"
@@ -101,15 +120,17 @@ let
         };
       };
     };
-  };
+  } // lib.optionalAttrs (app.icon != null) {
+    icon_png_path = "icons/${name}.png";
+  }) enabledApps;
 
   profilesJson = pkgs.writeText "wolf-profiles.json" (
     builtins.toJSON {
-      # Wolf shows the apps of this profile to every paired Moonlight client
-      # unless the client picked another profile in the Wolf UI.
-      profiles = lib.optional cfg.chromium.enable {
+      profiles = lib.optional (enabledApps != { }) {
+        # Wolf shows the apps of this profile to every paired Moonlight client
+        # unless the client picked another profile in the Wolf UI.
         id = "moonlight-profile-id";
-        apps = [ chromiumApp ];
+        apps = appEntries;
       };
     }
   );
@@ -128,16 +149,22 @@ let
       > $out
   '';
 
-  # Moonlight app icons are 200x266 (or 628x888); rasterise ./wolf/icon.svg.
-  chromiumIcon = pkgs.runCommandLocal "wolf-chromium-icon.png" {
-    nativeBuildInputs = [ pkgs.librsvg ];
-  } ''
-    rsvg-convert --width 200 --height 266 ${./wolf/icon.svg} --output $out
-  '';
+  # Moonlight app icons are 200x266 (or 628x888); rasterise the SVGs.
+  icons = lib.mapAttrs (
+    name: app:
+    if app.icon == null then
+      null
+    else
+      pkgs.runCommandLocal "wolf-${name}-icon.png" {
+        nativeBuildInputs = [ pkgs.librsvg ];
+      } ''
+        rsvg-convert --width 200 --height 266 ${app.icon} --output $out
+      ''
+  ) enabledApps;
 
   pythonEnv = pkgs.python3.withPackages (ps: [ ps.tomli-w ]);
 
-  # Runs before the Wolf container: installs/refreshes the icon, then rewrites
+  # Runs before the Wolf container: installs/refreshes the icons, then rewrites
   # config.toml from the generated baseline while preserving the pairing table.
   seedConfig = pkgs.writeShellApplication {
     name = "wolf-seed-config";
@@ -149,19 +176,18 @@ let
       install -d -m 0750 ${lib.escapeShellArg cfg.dataDir} \
         ${lib.escapeShellArg "${cfg.dataDir}/cfg"} \
         ${lib.escapeShellArg "${cfg.dataDir}/icons"} \
+        ${lib.escapeShellArg "${cfg.dataDir}/images"} \
         ${lib.escapeShellArg "${cfg.dataDir}/run"}
-      install -m 0644 ${chromiumIcon} ${lib.escapeShellArg "${cfg.dataDir}/icons/chromium.png"}
+      ${lib.concatStringsSep "\n" (
+        lib.mapAttrsToList (
+          name: icon:
+          lib.optionalString (icon != null)
+            "install -m 0644 ${icon} ${lib.escapeShellArg "${cfg.dataDir}/icons/${name}.png"}"
+        ) icons
+      )}
       python3 ${./wolf/seed-config.py} ${configToml} \
         ${lib.escapeShellArg "${cfg.dataDir}/cfg/config.toml"}
     '';
-  };
-
-  # Content-addressed copy of the build context: its store path changes exactly
-  # when the Dockerfile/launch script change, which is what the rebuild stamp
-  # compares against.
-  chromiumSrc = builtins.path {
-    path = ./wolf/chromium;
-    name = "wolf-chromium-image-src";
   };
 
   # Wolf's udev rules, vendored from the upstream repository
@@ -181,6 +207,51 @@ let
     SUBSYSTEMS=="input", ATTRS{name}=="Wolf *virtual*", MODE="0660", GROUP="input", ENV{ID_SEAT}="seat9", TAG-="uaccess"
     KERNEL=="hidraw*",   ATTRS{uevent}=="*HID_NAME=Wolf *virtual*", MODE="0660", GROUP="input", ENV{ID_SEAT}="seat9", TAG-="uaccess"
   '';
+
+  appImageServices = lib.mapAttrs' (
+    name: app:
+    lib.nameValuePair "wolf-${name}-image" {
+      description = "Build the ${app.title} app image used by Wolf";
+      wantedBy = [ "multi-user.target" ];
+      requires = [ "docker.service" ];
+      after = [
+        "docker.service"
+        "network-online.target"
+      ];
+      wants = [ "network-online.target" ];
+      path = [
+        config.virtualisation.docker.package
+        pkgs.coreutils
+      ];
+      script = ''
+        image=${lib.escapeShellArg app.image}
+        stamp=${lib.escapeShellArg "${cfg.dataDir}/images/${name}.rev"}
+        # Store path of the build context: changes exactly when the app's
+        # Dockerfile/startup script change.
+        rev=${app.source}
+
+        if [ -f "$stamp" ] && [ "$(cat "$stamp")" = "$rev" ] \
+          && docker image inspect "$image" > /dev/null 2>&1; then
+          echo "$image is up to date ($rev)"
+          exit 0
+        fi
+
+        echo "building $image from $rev"
+        docker build \
+          --pull \
+          --tag "$image" \
+          --build-arg "BASE_APP_IMAGE=${app.baseImage}" \
+          "$rev"
+        printf '%s' "$rev" > "$stamp"
+      '';
+      serviceConfig = {
+        Type = "oneshot";
+        RemainAfterExit = true;
+        # Pulling base-app + dnf installing the app on a cold cache.
+        TimeoutStartSec = "45min";
+      };
+    }
+  ) enabledApps;
 in
 {
   options.wolf = {
@@ -191,8 +262,8 @@ in
       default = "/var/lib/wolf";
       description = ''
         Host directory bind-mounted to `/etc/wolf` in the Wolf container. Holds
-        the runtime config, the pairing TLS material and the per-client app
-        state (for Chromium: the browser profile).
+        the runtime config, the pairing TLS material, the app images' rebuild
+        stamps and the per-client app state.
       '';
     };
 
@@ -220,6 +291,17 @@ in
         its pairing/RTSP responses. Unset means auto-detect (fine for a single
         LAN address; set it when the host also has VPN/container addresses so
         clients are told the right one).
+      '';
+    };
+
+    extraHosts = lib.mkOption {
+      type = lib.types.listOf lib.types.str;
+      default = [ ];
+      description = ''
+        Extra `/etc/hosts` entries for every app container, as `"host:ip"`.
+        Useful so an app can reach an internal service by its public hostname
+        through the LAN address, instead of relying on NAT loopback for DNS
+        names that resolve to the public IP.
       '';
     };
 
@@ -292,39 +374,93 @@ in
       };
     };
 
-    chromium = {
-      enable = lib.mkOption {
-        type = lib.types.bool;
-        default = true;
-        description = "Expose a streamable Chromium app to paired Moonlight clients.";
-      };
-      title = lib.mkOption {
-        type = lib.types.str;
-        default = "Chromium";
-        description = ''
-          App title in Moonlight. It is also the app state folder name under
-          `dataDir/profile_data/`, so renaming it starts with a fresh browser
-          profile.
-        '';
-      };
+    apps = lib.mkOption {
+      type = lib.types.attrsOf (
+        lib.types.submodule (
+          { name, ... }:
+          {
+            # Defaults for the apps this module knows about (source/icon/title);
+            # `mkDefault` so a machine config can still override every field.
+            # The attribute names must be static: computing this attrset from
+            # `name` would make the module system resolve `_module.args.name`
+            # (which needs `config`) while collecting `config` — recursion.
+            config = lib.mkIf (defaultApps ? ${name}) {
+              title = lib.mkDefault defaultApps.${name}.title;
+              source = lib.mkDefault defaultApps.${name}.source;
+              icon = lib.mkDefault defaultApps.${name}.icon;
+            };
 
-      image = lib.mkOption {
-        type = lib.types.str;
-        default = "gow/chromium:fedora";
-        description = ''
-          Local image tag built by `wolf-chromium-image.service` from
-          `./wolf/chromium`. Wolf pulls it from the local Docker daemon.
-        '';
-      };
+            options = {
+              enable = lib.mkEnableOption "the ${name} app";
 
-      baseImage = lib.mkOption {
-        type = lib.types.str;
-        default = "ghcr.io/games-on-whales/base-app:fedora";
-        description = ''
-          Games on Whales base image the Chromium image is derived from. Use
-          `:fedora` or pin a digest for reproducibility.
-        '';
-      };
+              title = lib.mkOption {
+                type = lib.types.str;
+                default = name;
+                description = ''
+                  App title in Moonlight. It is also the app state folder name
+                  under `dataDir/profile_data/<client>/`, so renaming it starts
+                  with a fresh app profile.
+                '';
+              };
+
+              image = lib.mkOption {
+                type = lib.types.str;
+                default = "gow/wolf-${name}:fedora";
+                description = ''
+                  Local image tag built by `wolf-${name}-image.service` from
+                  `source`. Wolf starts the app containers from it.
+                '';
+              };
+
+              baseImage = lib.mkOption {
+                type = lib.types.str;
+                default = "ghcr.io/games-on-whales/base-app:fedora";
+                description = ''
+                  Games on Whales base image the app image is derived from.
+                  Use `:fedora` or pin a digest for reproducibility.
+                '';
+              };
+
+              source = lib.mkOption {
+                type = lib.types.path;
+                description = ''
+                  Directory with the app's `Dockerfile` and `startup-app.sh`
+                  (also the Docker build context). Its contents are the rebuild
+                  trigger for the app image.
+                '';
+              };
+
+              icon = lib.mkOption {
+                type = lib.types.nullOr lib.types.path;
+                default = null;
+                description = ''
+                  SVG icon shown in Moonlight clients, rasterised to 200x266 PNG
+                  at build time. `null` means no icon.
+                '';
+              };
+
+              env = lib.mkOption {
+                type = lib.types.listOf lib.types.str;
+                default = [
+                  # base-app starts Sway and runs the app inside it; Wolf's own
+                  # compositor has no XWayland.
+                  "RUN_SWAY=1"
+                  # Devices base-app's init scripts take group membership for.
+                  "GOW_REQUIRED_DEVICES=/dev/input/event* /dev/dri/*"
+                ];
+                description = "Environment variables for the app container.";
+              };
+            };
+          }
+        )
+      );
+      default = { };
+      description = ''
+        Apps offered to Moonlight clients, by name. Chromium and PlasmaTube are
+        pre-defined (with `source`/`icon` pointing into `./wolf/apps`); enable
+        them with `wolf.apps.<name>.enable = true`. Additional apps only need a
+        build context (see the module header).
+      '';
     };
   };
 
@@ -391,54 +527,17 @@ in
     };
 
     # Rewrite config.toml (keeping pairings) right before Wolf (re)starts, and
-    # wait for the Chromium image build (without depending on its success).
-    systemd.services.docker-wolf = {
-      preStart = lib.mkBefore (lib.getExe seedConfig);
-    } // lib.optionalAttrs cfg.chromium.enable {
-      wants = [ "wolf-chromium-image.service" ];
-      after = [ "wolf-chromium-image.service" ];
-    };
-
-    # Build the Chromium app image on boot/in advance. The stamp makes this a
-    # no-op unless ./wolf/chromium changed or the image was pruned; base-app and
-    # chromium updates are pulled on the next rebuild (`--pull`).
-    systemd.services.wolf-chromium-image = lib.mkIf cfg.chromium.enable {
-      description = "Build the Chromium app image used by Wolf";
-      wantedBy = [ "multi-user.target" ];
-      requires = [ "docker.service" ];
-      after = [
-        "docker.service"
-        "network-online.target"
-      ];
-      wants = [ "network-online.target" ];
-      path = [
-        config.virtualisation.docker.package
-        pkgs.coreutils
-      ];
-      script = ''
-        image=${lib.escapeShellArg cfg.chromium.image}
-        stamp=${lib.escapeShellArg "${cfg.dataDir}/chromium-image.rev"}
-        rev=${lib.escapeShellArg "${chromiumSrc}"}
-
-        if [ -f "$stamp" ] && [ "$(cat "$stamp")" = "$rev" ] \
-          && docker image inspect "$image" > /dev/null 2>&1; then
-          echo "$image is up to date ($rev)"
-          exit 0
-        fi
-
-        echo "building $image from $rev"
-        docker build \
-          --pull \
-          --tag "$image" \
-          --build-arg "BASE_APP_IMAGE=${cfg.chromium.baseImage}" \
-          "$rev"
-        printf '%s' "$rev" > "$stamp"
-      '';
-      serviceConfig = {
-        Type = "oneshot";
-        RemainAfterExit = true;
-        # Pulling base-app + dnf installing chromium on a cold cache.
-        TimeoutStartSec = "45min";
+    # wait for the app image builds (without depending on their success: a
+    # registry outage should not take the server down). Build one image per
+    # enabled app on boot/in advance; the stamp makes that a no-op unless the
+    # app's build context changed or the image was pruned, and base-app/package
+    # updates are pulled on the next rebuild (`--pull`).
+    systemd.services = appImageServices // {
+      docker-wolf = {
+        preStart = lib.mkBefore (lib.getExe seedConfig);
+      } // lib.optionalAttrs (enabledApps != { }) {
+        wants = lib.mapAttrsToList (name: _: "wolf-${name}-image.service") enabledApps;
+        after = lib.mapAttrsToList (name: _: "wolf-${name}-image.service") enabledApps;
       };
     };
 
@@ -446,6 +545,7 @@ in
       "d ${cfg.dataDir} 0750 root root -"
       "d ${cfg.dataDir}/cfg 0750 root root -"
       "d ${cfg.dataDir}/icons 0750 root root -"
+      "d ${cfg.dataDir}/images 0750 root root -"
       "d ${cfg.dataDir}/run 0750 root root -"
     ];
   };

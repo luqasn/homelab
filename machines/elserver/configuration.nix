@@ -45,6 +45,7 @@ in
     ../../modules/coder/power.nix
     ../../modules/coder/opencode-proxy.nix
     ../../modules/wolf.nix
+    ../../modules/invidious.nix
     # microvm.nix host: elserver can ALSO run Coder workspace VMs (not just
     # offsite-backup). The template's `microvm_host` coder_parameter lets a
     # user pick per workspace; the embedded provisioner (running here) SSHes
@@ -91,18 +92,19 @@ in
   # `microvm_host` template parameter selects the host; default offsite-backup.
   coder.server.enable = true;
 
-  # Wolf: Moonlight streaming server with a Chromium app, so the browser can be
-  # used as a remote desktop from any Moonlight client. Encodes with the Intel
-  # iGPU (renderD128, same device Jellyfin uses) and keeps browser profiles in
-  # /var/lib/wolf/profile_data (see modules/wolf.nix). Mount that directory from
-  # its own ZFS dataset (zfs create ssd/data/wolf) if the browser profiles
-  # should not live on the root dataset; create the dataset before deploying.
+  # Wolf: Moonlight streaming server exposing apps as streamable virtual
+  # desktops. Chromium for general browsing, PlasmaTube (touch-first) for
+  # YouTube through the self-hosted Invidious instance from
+  # modules/invidious.nix. Encodes with the Intel iGPU (renderD128, same device
+  # Jellyfin uses); each app keeps its state in /var/lib/wolf/profile_data (see
+  # modules/wolf.nix). Mount that directory from its own ZFS dataset
+  # (zfs create ssd/data/wolf) if the app profiles should not live on the root
+  # dataset; create the dataset before deploying.
   wolf = {
     enable = true;
     # Moonlight clients are on the LAN; elserver also has a Tailscale address
     # (userspace networking) and Docker bridges, so pin the advertised IP.
     internalIp = config.common.internalIp;
-    chromium.enable = true;
     # The iGPU's HEVC/AV1 encoders are not usable through the container's VAAPI
     # driver (Wolf logs "vah265enc: vaEndPicture: internal encoding error", the
     # stream then dies with "lack of video traffic" on the client). Only offer
@@ -111,6 +113,16 @@ in
       hevc = false;
       av1 = false;
     };
+    apps = {
+      chromium.enable = true;
+      plasmatube.enable = true;
+    };
+    # PlasmaTube's Invidious source is served under the internal hostname, which
+    # resolves to the public IP; point the app containers at the LAN address so
+    # playback does not depend on the router's NAT loopback.
+    extraHosts = [
+      "invidious.${config.common.internalDomain}:${config.common.internalIp}"
+    ];
   };
 
   # elserver as an alternate microvm host. `eno1` is elserver's uplink (the
