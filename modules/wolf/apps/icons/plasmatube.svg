@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="200" height="266" viewBox="0 0 200 266">
+  <!-- App icon shown in Moonlight clients (rasterised to PNG at build time,
+       see modules/wolf.nix). A play badge in Plasma blue. -->
+  <rect width="200" height="266" rx="16" fill="#1b1e20"/>
+  <circle cx="100" cy="133" r="66" fill="#3daee9"/>
+  <path d="M 82 100 L 130 133 L 82 166 Z" fill="#1b1e20"/>
+</svg>
