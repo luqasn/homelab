@@ -38,6 +38,28 @@ rm -f "$HOME/.config/chromium/SingletonLock" \
 # own compositor has no XWayland, and a real compositor in between handles
 # Chromium's popups/fullscreen/multi-window behaviour much better.
 #
+# It is launched through a small wrapper instead of directly: launch-comp.sh
+# appends `&& killall sway` to the app command, so only a *successful* app exit
+# ends the session. A crashed or killed browser would leave Sway's empty desktop
+# (waybar only, no way to start the browser again except the kitty terminal). The
+# wrapper stops Sway whatever the exit status, so Moonlight returns to the app
+# list and the browser can just be started again.
+wrapper=/tmp/launch-chromium
+cat > "$wrapper" <<EOF
+#!/bin/bash
+"$chromium_bin" \\
+  --ozone-platform=wayland \\
+  --no-sandbox \\
+  --password-store=basic \\
+  --no-first-run \\
+  --no-default-browser-check \\
+  --enable-logging=stderr
+status=\$?
+echo "[\$(date +'%Y-%m-%d %H:%M:%S')] [Chromium] exited with status \$status, stopping Sway"
+killall sway
+EOF
+chmod +x "$wrapper"
+
 # Flags:
 #   --ozone-platform=wayland  render as a native Wayland client (no XWayland)
 #   --no-sandbox              Chromium's own sandbox needs privileges the Wolf
@@ -64,10 +86,4 @@ rm -f "$HOME/.config/chromium/SingletonLock" \
 #
 # /dev/shm is the host's (the Wolf app container runs with IpcMode=host), so
 # Chromium's shared memory works without --disable-dev-shm-usage.
-launcher "$chromium_bin" \
-  --ozone-platform=wayland \
-  --no-sandbox \
-  --password-store=basic \
-  --no-first-run \
-  --no-default-browser-check \
-  --enable-logging=stderr
+launcher "$wrapper"
