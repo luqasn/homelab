@@ -6,6 +6,26 @@
   ...
 }:
 let
+  # hoopsnake pins tailscale.com v1.96.5, which vendors an old
+  # go-json-experiment/json that references json.SkipFunc and
+  # json.DiscardUnknownMembers from encoding/json/v2. Go 1.27 removed both, so
+  # building the input's package with the default toolchain fails with
+  # "undefined: json.SkipFunc". Build it with Go 1.26 instead until hoopsnake
+  # (or tailscale) bumps that dependency.
+  hoopsnakePackage = pkgs.buildGo126Module {
+    pname = "hoopsnake";
+    version = "0.0.0";
+    vendorHash = builtins.readFile "${inputs.hoopsnake}/default.sri";
+    subPackages = [ "cmd/hoopsnake" ];
+    src = pkgs.lib.sourceFilesBySuffices (pkgs.lib.sources.cleanSource inputs.hoopsnake) [
+      ".go"
+      ".mod"
+      ".sum"
+    ];
+    env.CGO_ENABLED = 0;
+    meta.mainProgram = "hoopsnake";
+  };
+
   # hoopsnake's NixOS module still branches on boot.initrd.systemd.enable to
   # support a scripted stage-1. nixpkgs removed that option (and made reading it
   # throw) when it dropped scripted stage-1 in
@@ -29,7 +49,7 @@ let
     withSystem =
       _system: f:
       f {
-        config.packages.default = inputs.hoopsnake.packages.${pkgs.stdenv.hostPlatform.system}.default;
+        config.packages.default = hoopsnakePackage;
       };
   };
 in

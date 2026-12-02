@@ -16,12 +16,17 @@
 # works. If playback starts failing with "This video is unavailable" / 403s,
 # check `journalctl -u invidious` and the companion's logs
 # (`journalctl -u docker-invidious-companion`).
-{ config, lib, pkgs, ... }:
+{
+  config,
+  lib,
+  pkgs,
+  ...
+}:
 let
   utils = import ../lib {
     inherit config lib;
   };
-  domain = "invidious.${config.common.internalDomain}";
+  domain = "youtube.${config.common.domain}";
 
   companionDir = "/var/lib/invidious-companion";
   companionCacheDir = "${companionDir}/cache";
@@ -57,7 +62,7 @@ in
   # every internal host from the existing wildcard certificate instead. No
   # `port` here: the Invidious module owns `locations."/"` (it also handles
   # `serviceScale` upstreams), mkVirtualHost only contributes TLS/listen config.
-  services.nginx.virtualHosts.${domain} = (utils.mkVirtualHost { internal = true; }) // {
+  services.nginx.virtualHosts.${domain} = (utils.mkVirtualHost { internal = false; }) // {
     enableACME = false;
   };
 

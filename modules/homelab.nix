@@ -237,7 +237,10 @@ in
           ];
           dnsProvider = "desec";
           dnsResolver = "9.9.9.9:53";
-          dnsPropagationCheck = true;
+          # Used to be the single `dnsPropagationCheck = true`, which enabled
+          # both lego checks. nixpkgs split it into these two options.
+          dnsAuthoritativePropagationCheck = true;
+          dnsRecursivePropagationCheck = true;
           credentialFiles = {
             "DESEC_TOKEN_FILE" = config.sops.secrets.desec-token.path;
           };
