@@ -278,6 +278,43 @@ in
     fsType = "zfs";
   };
 
+  # Home Assistant keeps its configuration.yaml, .storage and the recorder
+  # SQLite database in configDir; move them off /var/lib/hass (on the root
+  # dataset) onto their own ZFS dataset. Gate the unit on the mount so a failed
+  # dataset mount cannot make it write into /data on the root dataset instead.
+  services.home-assistant.configDir = "/data/homeassistant";
+  systemd.services.home-assistant.unitConfig.ConditionPathIsMountPoint = [
+    "/data/homeassistant"
+  ];
+
+  # One-time, idempotent migration of the data that used to live in
+  # /var/lib/hass. The source is left in place as a fallback, so it can be
+  # removed by hand once Home Assistant works from /data/homeassistant.
+  systemd.services.home-assistant-migrate = {
+    description = "Migrate Home Assistant data to /data/homeassistant";
+    wantedBy = [ "home-assistant.service" ];
+    before = [ "home-assistant.service" ];
+    unitConfig.RequiresMountsFor = [ "/data/homeassistant" ];
+    serviceConfig = {
+      Type = "oneshot";
+      RemainAfterExit = true;
+    };
+    script = ''
+      set -euo pipefail
+      marker=/data/homeassistant/.migrated-from-var-lib-hass
+      if [ ! -e "$marker" ]; then
+        # Only migrate when Home Assistant has never run from the new
+        # location and the old one actually holds its state (.storage).
+        if [ -e /var/lib/hass/.storage ] && [ ! -e /data/homeassistant/.storage ]; then
+          echo "copying /var/lib/hass to /data/homeassistant"
+          cp -a /var/lib/hass/. /data/homeassistant/
+        fi
+        touch "$marker"
+      fi
+      chown -R hass:hass /data/homeassistant
+    '';
+  };
+
   fileSystems."/data/freshrss" = {
     device = "ssd/data/freshrss";
     fsType = "zfs";
