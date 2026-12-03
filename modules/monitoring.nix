@@ -164,7 +164,7 @@ in
       # of 15 days, so the TSDB silently dropped everything older than that.
       # Keep two years for capacity/trend queries (~17 GiB/year at the current
       # series count), and leave `retentionSize` unset so time is the only limit.
-      retentionTime = "2y";
+      retentionTime = "3y";
 
       extraFlags = [ "--enable-feature=promql-binop-fill-modifiers" ];
       exporters = lib.mkMerge [
