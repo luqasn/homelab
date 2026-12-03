@@ -14,6 +14,25 @@ let
     pkgs.writeShellScript "get-power-status.sh" ''
       ${pkgs.smartmontools}/bin/smartctl -i -d ata -n standby /dev/disk/by-id/${deviceId}
     '';
+
+  # With `--collector.dataset-snapshot` + `--properties.dataset-snapshot=...`
+  # (see the zfs exporter below) pdf/zfs_exporter emits the snapshot copy of
+  # *every* listed property. The four byte families therefore exist once per
+  # snapshot, which made them ~17k series each (~68k total, ~57% of the whole
+  # TSDB) while nothing ever queries the snapshot variants:
+  #   - `zfs:dataset_used_bytes` filters `type="filesystem"`
+  #   - the offsite freshness/lag rules only use `zfs_dataset_creation_timestamp`
+  # Drop the snapshot byte families at ingest and keep everything else, so
+  # per-snapshot sizes are still available for `type="filesystem"` and the
+  # creation timestamps stay intact.
+  dropSnapshotSizeMetrics = {
+    source_labels = [
+      "__name__"
+      "type"
+    ];
+    regex = "zfs_dataset_(logical_used|referenced|used|written)_bytes;snapshot";
+    action = "drop";
+  };
 in
 {
   options.monitoring.disks = lib.mkOption {
@@ -139,6 +158,14 @@ in
     services.prometheus = {
       enable = true;
       port = 9001;
+
+      # NixOS leaves `retentionTime` at null, which omits
+      # --storage.tsdb.retention.time and lets Prometheus apply its own default
+      # of 15 days, so the TSDB silently dropped everything older than that.
+      # Keep two years for capacity/trend queries (~17 GiB/year at the current
+      # series count), and leave `retentionSize` unset so time is the only limit.
+      retentionTime = "2y";
+
       extraFlags = [ "--enable-feature=promql-binop-fill-modifiers" ];
       exporters = lib.mkMerge [
         {
@@ -293,6 +320,17 @@ in
 
       scrapeConfigs = [
         {
+          # Scrape Prometheus itself so TSDB health is visible: retention and
+          # compaction (`prometheus_tsdb_*`), head series cardinality and scrape
+          # duration. Without this job those metrics do not exist anywhere.
+          job_name = "prometheus";
+          static_configs = [
+            {
+              targets = [ "127.0.0.1:${toString config.services.prometheus.port}" ];
+            }
+          ];
+        }
+        {
           job_name = "node";
           static_configs = [
             {
@@ -354,7 +392,15 @@ in
       ++ lib.optionals config.services.prometheus.exporters.zfs.enable [
         {
           job_name = "zfs";
+          # This job alone produced ~74% of all scraped samples (86k of 117k per
+          # scrape) and the datasets/snapshots it describes only change on the
+          # order of hours: snapshots are created once a night and used bytes
+          # barely move. 2m instead of 60s halves that with no loss of alerting
+          # resolution. Do not go to 5m: the default `query.lookback-delta` is
+          # 5m, so instant queries/panels would start showing gaps.
+          scrape_interval = "2m";
           scrape_timeout = "30s";
+          metric_relabel_configs = [ dropSnapshotSizeMetrics ];
           static_configs = [
             { targets = [ "localhost:${toString config.services.prometheus.exporters.zfs.port}" ]; }
           ];
@@ -381,7 +427,14 @@ in
         # interval before it powers off. Failed scrapes while it's off are
         # harmless (up=0); the freshness rules use last_over_time(...[48h]) to
         # retain the last good sample for 48h.
+        #
+        # Keep the default 60s interval here (unlike the local `zfs` job): the
+        # host is only up for ~5 minutes per night, so a coarser interval would
+        # leave just one or two scrapes in that window. Fly-by scrapes of a
+        # powered-off host cost nothing in storage. The snapshot byte families
+        # are dropped for the same reason as in the local job.
         job_name = "offsite-backup-zfs";
+        metric_relabel_configs = [ dropSnapshotSizeMetrics ];
         static_configs = [
           {
             targets = [
