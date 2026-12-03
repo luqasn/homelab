@@ -118,7 +118,20 @@ in
         mail_from_address = "server";
         cache_path = "${config.datasets.nextcloud}/cache";
 
-        appstoreenabled = true;
+        # Do not let Nextcloud install app updates from the app store. The apps
+        # in `extraApps` are provided by Nix through the read-only `nix-apps`
+        # directory, and an app-store update writes a second copy into the
+        # writable `store-apps` directory. Both copies register the same
+        # Composer autoloader, so `occ upgrade` aborts with
+        # "Cannot redeclare class ComposerAutoloaderInit<App>". nextcloud-setup
+        # then fails after nginx/php-fpm already switched to the new package,
+        # leaving the instance on a mixed version (e.g. 33.0.11 core with the
+        # 33.0.10 apps from the stale override.config.php).
+        #
+        # The module defaults this to false when extraApps is non-empty (see the
+        # extraApps option description); the explicit `true` used to override
+        # that. Apps already installed from the store keep working from
+        # store-apps; only installing/updating them there is disabled.
         # log_type = "file";
         #loglevel = 0;
         # Use persistent SQL connections.
