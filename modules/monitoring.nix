@@ -139,6 +139,14 @@ in
     services.prometheus = {
       enable = true;
       port = 9001;
+
+      # NixOS leaves `retentionTime` at null, which omits
+      # --storage.tsdb.retention.time and lets Prometheus apply its own default
+      # of 15 days, so the TSDB silently dropped everything older than that.
+      # Keep two years for capacity/trend queries (~17 GiB/year at the current
+      # series count), and leave `retentionSize` unset so time is the only limit.
+      retentionTime = "2y";
+
       extraFlags = [ "--enable-feature=promql-binop-fill-modifiers" ];
       exporters = lib.mkMerge [
         {
@@ -292,6 +300,17 @@ in
       ];
 
       scrapeConfigs = [
+        {
+          # Scrape Prometheus itself so TSDB health is visible: retention and
+          # compaction (`prometheus_tsdb_*`), head series cardinality and scrape
+          # duration. Without this job those metrics do not exist anywhere.
+          job_name = "prometheus";
+          static_configs = [
+            {
+              targets = [ "127.0.0.1:${toString config.services.prometheus.port}" ];
+            }
+          ];
+        }
         {
           job_name = "node";
           static_configs = [
