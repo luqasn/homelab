@@ -425,6 +425,12 @@ in
 
   #  security.acme.defaults.server = "https://acme-staging-v02.api.letsencrypt.org/directory";
 
+  # Mail every Prometheus alert to the admin address (Alertmanager). Only set
+  # on elserver: it already scrapes every host, and a second Alertmanager on
+  # offsite-backup would mail the same alert twice. See modules/monitoring.nix
+  # for the SMTP details.
+  monitoring.alertEmail = "lucas@romeromail.de";
+
   monitoring.disks = [
     {
       name = "power-hdd-Z140A0SCFVGG";

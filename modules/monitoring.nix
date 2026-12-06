@@ -5,6 +5,7 @@
   ...
 }:
 let
+  cfg = config.monitoring;
   utils = import ../lib {
     inherit config;
     inherit lib;
@@ -55,6 +56,23 @@ in
     default = [ ];
     description = "List of disks to monitor via the script exporter.";
   };
+  ##########################################################################
+  # Alerting
+  ##########################################################################
+  options.monitoring.alertEmail = lib.mkOption {
+    type = lib.types.nullOr lib.types.str;
+    default = null;
+    description = ''
+      Address that Prometheus Alertmanager mails alerts to. `null` (the
+      default) keeps Alertmanager disabled on this host.
+
+      Enable it on exactly one machine: the one whose Prometheus already sees
+      every host. A second Alertmanager would mail the same alert twice, and
+      because both Prometheis scrape themselves on 127.0.0.1 the two mails
+      would even carry identical label sets.
+    '';
+  };
+
   options.monitoring.scrapeOffsiteBackup = lib.mkOption {
     type = lib.types.nullOr lib.types.str;
     default = null;
@@ -219,6 +237,18 @@ in
 
       checkConfig = false;
 
+      # Alerts are routed to the local Alertmanager below (only enabled on the
+      # host that sets `monitoring.alertEmail`).
+      alertmanagers = lib.optional (cfg.alertEmail != null) {
+        static_configs = [
+          {
+            targets = [
+              "127.0.0.1:${toString config.services.prometheus.alertmanager.port}"
+            ];
+          }
+        ];
+      };
+
       rules = [
         (builtins.toJSON {
           groups = [
@@ -231,6 +261,7 @@ in
                     node_systemd_unit_state{state="failed"} > 0
                   '';
                   for = "5m";
+                  labels.severity = "critical";
                   annotations = {
                     summary = "Unit {{ $labels.name }} failed";
                   };
@@ -312,6 +343,174 @@ in
                   labels.severity = "warning";
                   annotations.summary = "ZFS dataset {{ $labels.dataset }} is stale";
                 }
+                {
+                  # pdf/zfs_exporter exposes the pool health as a numeric code
+                  # (0=ONLINE, 1=DEGRADED, 2=FAULTED, 3=OFFLINE, 4=UNAVAIL,
+                  # 5=REMOVED, 6=SUSPENDED), so anything non-zero is bad. A
+                  # DEGRADED pool still serves data, which is exactly why this
+                  # must page: without a spare the next failure takes the pool
+                  # offline. `zpool status` shows the offending vdev.
+                  alert = "ZfsPoolDegraded";
+                  expr = ''zfs_pool_health > 0'';
+                  for = "1m";
+                  labels.severity = "critical";
+                  annotations.summary = ''ZFS pool {{ $labels.pool }} is not ONLINE (health code {{ $value }}: 1=DEGRADED 2=FAULTED 3=OFFLINE 4=UNAVAIL 5=REMOVED 6=SUSPENDED)'';
+                }
+                {
+                  # Same alert name as the warning below on purpose: the
+                  # inhibition rule in the Alertmanager config suppresses the
+                  # 85% warning while this 95% critical is firing for the same
+                  # pool.
+                  alert = "ZfsPoolCapacityHigh";
+                  expr = ''zfs_pool_capacity_ratio * 100 > 85'';
+                  for = "15m";
+                  labels.severity = "warning";
+                  annotations.summary = "ZFS pool {{ $labels.pool }} is {{ $value | humanize }}% full";
+                }
+                {
+                  alert = "ZfsPoolCapacityHigh";
+                  expr = ''zfs_pool_capacity_ratio * 100 > 95'';
+                  for = "5m";
+                  labels.severity = "critical";
+                  annotations.summary = "ZFS pool {{ $labels.pool }} is {{ $value | humanize }}% full";
+                }
+                {
+                  alert = "ZfsPoolReadonly";
+                  expr = ''zfs_pool_readonly == 1'';
+                  for = "5m";
+                  labels.severity = "critical";
+                  annotations.summary = "ZFS pool {{ $labels.pool }} is read-only";
+                }
+              ];
+            }
+          ];
+        })
+
+        # Generic host health. Kept in its own group so the alert names match
+        # the widely used node_exporter mixin names.
+        (builtins.toJSON {
+          groups = [
+            {
+              name = "host";
+              rules = [
+                {
+                  # offsite-backup-zfs is down on purpose (the host is powered
+                  # off ~23h/day) and offsite_server_power scrapes the smart
+                  # plug on port 80, which only answers while the plug is on;
+                  # both have their own coverage in modules/offsite-backup.nix.
+                  alert = "HostDown";
+                  expr = ''up{job!~"offsite-backup-zfs|offsite_server_power"} == 0'';
+                  for = "5m";
+                  labels.severity = "critical";
+                  annotations.summary = "{{ $labels.job }} target {{ $labels.instance }} is down";
+                }
+                {
+                  # ZFS itself is covered by ZfsPoolCapacityHigh: every dataset
+                  # of a pool reports the pool's free space, so alerting per
+                  # mountpoint would mail one alert per dataset. This rule is
+                  # for real (non-virtual) filesystems such as /boot.
+                  alert = "NodeFilesystemSpaceFillingUp";
+                  expr = ''
+                    100 - (
+                      node_filesystem_avail_bytes{fstype!~"tmpfs|ramfs|devtmpfs|overlay|squashfs|iso9660|zfs|fuse.*|autofs|nsfs|cgroup2?"}
+                      / node_filesystem_size_bytes{fstype!~"tmpfs|ramfs|devtmpfs|overlay|squashfs|iso9660|zfs|fuse.*|autofs|nsfs|cgroup2?"}
+                      * 100
+                    ) > 85
+                  '';
+                  for = "15m";
+                  labels.severity = "warning";
+                  annotations.summary = "{{ $labels.mountpoint }} on {{ $labels.instance }} is {{ $value | humanize }}% full";
+                }
+                {
+                  alert = "NodeFilesystemSpaceFillingUp";
+                  expr = ''
+                    100 - (
+                      node_filesystem_avail_bytes{fstype!~"tmpfs|ramfs|devtmpfs|overlay|squashfs|iso9660|zfs|fuse.*|autofs|nsfs|cgroup2?"}
+                      / node_filesystem_size_bytes{fstype!~"tmpfs|ramfs|devtmpfs|overlay|squashfs|iso9660|zfs|fuse.*|autofs|nsfs|cgroup2?"}
+                      * 100
+                    ) > 95
+                  '';
+                  for = "5m";
+                  labels.severity = "critical";
+                  annotations.summary = "{{ $labels.mountpoint }} on {{ $labels.instance }} is {{ $value | humanize }}% full";
+                }
+                {
+                  alert = "NodeFilesystemInodesFull";
+                  expr = ''
+                    node_filesystem_files_free{fstype!~"tmpfs|ramfs|devtmpfs|overlay|squashfs|iso9660|zfs|fuse.*|autofs|nsfs|cgroup2?"}
+                    / node_filesystem_files{fstype!~"tmpfs|ramfs|devtmpfs|overlay|squashfs|iso9660|zfs|fuse.*|autofs|nsfs|cgroup2?"}
+                    * 100 < 5
+                  '';
+                  for = "1h";
+                  labels.severity = "warning";
+                  annotations.summary = "{{ $labels.mountpoint }} on {{ $labels.instance }} is running out of inodes ({{ $value | humanize }}% free)";
+                }
+                {
+                  alert = "NodeCpuUsageHigh";
+                  expr = ''
+                    100 - (avg by (instance) (rate(node_cpu_seconds_total{mode="idle"}[5m])) * 100) > 90
+                  '';
+                  for = "15m";
+                  labels.severity = "warning";
+                  annotations.summary = "{{ $labels.instance }} CPU usage is {{ $value | humanize }}%";
+                }
+                {
+                  alert = "NodeMemoryUsageHigh";
+                  expr = ''
+                    (1 - node_memory_MemAvailable_bytes / node_memory_MemTotal_bytes) * 100 > 90
+                  '';
+                  for = "10m";
+                  labels.severity = "warning";
+                  annotations.summary = "{{ $labels.instance }} memory usage is {{ $value | humanize }}%";
+                }
+                {
+                  # elserver runs VMs and containers, so 2x cores is the point
+                  # where it stops being "busy" and starts being "stuck".
+                  alert = "NodeLoadHigh";
+                  expr = ''
+                    node_load5 > on (instance) (count by (instance) (node_cpu_seconds_total{mode="idle"}) * 2)
+                  '';
+                  for = "30m";
+                  labels.severity = "warning";
+                  annotations.summary = "{{ $labels.instance }} load5 is {{ $value }}, more than twice its core count";
+                }
+                {
+                  alert = "NodeOomKill";
+                  expr = ''increase(node_vmstat_oom_kill[15m]) > 0'';
+                  for = "0m";
+                  labels.severity = "warning";
+                  annotations.summary = "{{ $labels.instance }} killed a process because it ran out of memory";
+                }
+                {
+                  alert = "PrometheusConfigReloadFailed";
+                  expr = ''prometheus_config_last_reload_successful == 0'';
+                  for = "10m";
+                  labels.severity = "warning";
+                  annotations.summary = "Prometheus on {{ $labels.instance }} failed to reload its config";
+                }
+                {
+                  alert = "PrometheusRuleEvaluationFailures";
+                  expr = ''increase(prometheus_rule_evaluation_failures_total[15m]) > 0'';
+                  for = "10m";
+                  labels.severity = "warning";
+                  annotations.summary = "Prometheus on {{ $labels.instance }} is failing to evaluate rules";
+                }
+                {
+                  alert = "PrometheusCompactionFailures";
+                  expr = ''increase(prometheus_tsdb_compactions_failed_total[1h]) > 0'';
+                  for = "1h";
+                  labels.severity = "warning";
+                  annotations.summary = "Prometheus on {{ $labels.instance }} is failing to compact its TSDB";
+                }
+                {
+                  # Catches a broken mail path (wrong password, SMTP host down)
+                  # without needing to wait for the next real alert.
+                  alert = "AlertmanagerNotificationsFailing";
+                  expr = ''increase(alertmanager_notifications_failed_total[15m]) > 0'';
+                  for = "5m";
+                  labels.severity = "warning";
+                  annotations.summary = "Alertmanager on {{ $labels.instance }} is failing to send notifications";
+                }
               ];
             }
           ];
@@ -375,6 +574,18 @@ in
           ];
         }
       ]
+      ++ lib.optional (cfg.alertEmail != null) {
+        # Scrape Alertmanager so its own health is visible (delivery failures,
+        # config reload) and `HostDown` covers it like any other target.
+        job_name = "alertmanager";
+        static_configs = [
+          {
+            targets = [
+              "127.0.0.1:${toString config.services.prometheus.alertmanager.port}"
+            ];
+          }
+        ];
+      }
       ++ map (disk: {
         job_name = "script-${disk.name}";
         metrics_path = "/probe";
@@ -444,6 +655,115 @@ in
         ];
       };
     };
+
+    # ------------------------------------------------------------------
+    # Alertmanager: mail every firing/resolved alert to
+    # `monitoring.alertEmail`.
+    #
+    # Mail goes out through the same upstream SMTP account that msmtp already
+    # uses for every other notification in this repo (modules/homelab.nix),
+    # not through the local mailserver: the local one only knows the mailbox
+    # because a nightly imapsync copies it from goserver.host, so sending
+    # straight to the upstream host keeps alerts in the mailbox the user
+    # actually reads. Enable it on elserver only (`monitoring.alertEmail`),
+    # which also avoids duplicate mails from offsite-backup's Prometheus.
+    # ------------------------------------------------------------------
+    services.prometheus.alertmanager =
+      lib.mkIf (cfg.alertEmail != null)
+        (
+          let
+            smtp = config.programs.msmtp.accounts.default;
+          in
+          {
+            enable = true;
+            listenAddress = "127.0.0.1";
+            port = 9093;
+            webExternalUrl = "https://alertmanager.${config.common.internalDomain}";
+
+            configuration = {
+              route = {
+                receiver = "email";
+                # One mail per alert per instance: grouping harder would bury a
+                # single downed host inside unrelated alerts.
+                group_by = [
+                  "alertname"
+                  "instance"
+                ];
+                group_wait = "30s";
+                group_interval = "5m";
+                # A still-firing alert re-mails twice a day, which is enough to
+                # notice a problem that nobody fixed overnight.
+                repeat_interval = "12h";
+              };
+
+              inhibit_rules = [
+                {
+                  # The 95% critical silences the 85% warning for the same
+                  # alert (same `alertname`, e.g. ZfsPoolCapacityHigh) on the
+                  # same target. `pool`/`mountpoint` are in `equal` so a
+                  # critical for one pool does not mute the warning for a
+                  # different pool on that host.
+                  source_matchers = [ ''severity="critical"'' ];
+                  target_matchers = [ ''severity="warning"'' ];
+                  equal = [
+                    "alertname"
+                    "instance"
+                    "pool"
+                    "mountpoint"
+                  ];
+                }
+              ];
+
+              receivers = [
+                {
+                  name = "email";
+                  email_configs = [
+                    {
+                      to = cfg.alertEmail;
+                      from = smtp.from;
+                      # Reuse the msmtp account so there is a single set of SMTP
+                      # credentials to maintain. msmtp uses port 465 with
+                      # implicit TLS (tls_starttls=off); Alertmanager applies
+                      # implicit TLS automatically for port 465.
+                      smarthost = "${smtp.host}:${toString config.programs.msmtp.defaults.port}";
+                      auth_username = smtp.user;
+                      # Alertmanager runs as a DynamicUser, so it cannot read
+                      # the root-owned sops secret itself. The unit is handed
+                      # the secret as a systemd credential (see below) and
+                      # reads it from there.
+                      auth_password_file = "/run/credentials/${config.systemd.services.alertmanager.name}/smtp-password";
+                      # Fail loudly if the server offers no TLS instead of
+                      # silently sending credentials in the clear.
+                      require_tls = true;
+                      # Mail the all-clear as well, otherwise a fixed problem
+                      # looks identical to a problem nobody ever noticed.
+                      send_resolved = true;
+                    }
+                  ];
+                }
+              ];
+            };
+          }
+        );
+
+    systemd.services.alertmanager = lib.mkIf (cfg.alertEmail != null) {
+      # The credential is copied by systemd (as root) when the unit starts, so
+      # the secret's own owner/group/permissions do not matter. sops-nix
+      # installs /run/secrets/* from its activation script, so the file is
+      # already there whenever this unit starts.
+      serviceConfig.LoadCredential = "smtp-password:${
+        config.sops.secrets.sendgrid-password.path
+      }";
+    };
+
+    services.nginx.virtualHosts."alertmanager.${config.common.internalDomain}" =
+      lib.mkIf (cfg.alertEmail != null)
+        (
+          utils.mkVirtualHost {
+            port = config.services.prometheus.alertmanager.port;
+            internal = true;
+          }
+        );
 
     services.nginx.virtualHosts."prometheus.${config.common.internalDomain}" = utils.mkVirtualHost {
       port = config.services.prometheus.port;
