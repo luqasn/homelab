@@ -55,6 +55,16 @@ let
   # line is flat at `notHeating`, which is exactly the summer floor. Below 5 °C
   # the same line extrapolates; re-fit both constants once a full heating
   # season has been scraped.
+  # Backfill helper for the gas:* rules. The server has no repo checkout, so
+  # the script and its flattened rule file are shipped in the closure together
+  # (the script resolves the JSON next to itself).
+  gasBackfill = pkgs.runCommand "gas-backfill" { } ''
+    mkdir -p $out
+    cp ${../scripts/backfill-gas-rules.sh} $out/backfill-gas-rules.sh
+    cp ${../scripts/gas-backfill.rules.json} $out/gas-backfill.rules.json
+    chmod +x $out/backfill-gas-rules.sh
+  '';
+
   gasModel = {
     at5C = "7.12";
     slope = "0.585";
@@ -939,6 +949,44 @@ in
     # actually reads. Enable it on elserver only (`monitoring.alertEmail`),
     # which also avoids duplicate mails from offsite-backup's Prometheus.
     # ------------------------------------------------------------------
+    # One-off backfill of the `gas` recording rules, so the Grafana dashboard
+    # has history from before the rules existed. Prometheus cannot backfill
+    # recording rules itself, and promtool cannot chain rules that read another
+    # recorded series, hence scripts/gas-backfill.rules.json (a flattened copy
+    # of the same rules, documented in the script header).
+    #
+    # Manual on purpose — it restarts Prometheus and there is nothing to gain
+    # from running it more than once:
+    #
+    #   sudo systemctl start prometheus-backfill-gas
+    #   journalctl -u prometheus-backfill-gas -f
+    #
+    # Note the deliberate absence of Requires/PartOf: the script stops
+    # prometheus.service itself, and a dependency would make systemd tear this
+    # unit down in the middle of the copy.
+    systemd.services.prometheus-backfill-gas = lib.mkIf config.services.prometheus.enable {
+      description = "Backfill the gas:* Prometheus recording rules from the Home Assistant series";
+      after = [ "prometheus.service" ];
+      path = [
+        pkgs.bash
+        pkgs.coreutils
+        pkgs.findutils
+        pkgs.systemd
+        pkgs.prometheus.cli
+      ];
+      environment = {
+        PROM_URL = "http://127.0.0.1:${toString config.services.prometheus.port}";
+        DATA_DIR = "/var/lib/${config.services.prometheus.stateDir}/data";
+      };
+      serviceConfig = {
+        Type = "oneshot";
+        RemainAfterExit = true;
+        # 80 days at 1h resolution against localhost: minutes, not seconds.
+        TimeoutStartSec = "1h";
+        ExecStart = "${gasBackfill}/backfill-gas-rules.sh";
+      };
+    };
+
     services.prometheus.alertmanager =
       lib.mkIf (cfg.alertEmail != null)
         (
