@@ -80,6 +80,31 @@ def window_mean(slots, values, upto, n):
     return sum(present) / len(present)
 
 
+def sanitize(meter, slots, window=12):
+    """Median-filter the meter and keep it non-decreasing.
+
+    The raw series glitches now and then (114.4 m³ instead of ~77 030 for ten
+    minutes on 2026-12-08), which a 24 h difference turns into ±77 000 m³. The
+    live rule takes a 1 h median for the same reason; this mirrors it and also
+    enforces monotonicity, which a cumulative meter has by definition.
+    """
+    out, recent = {}, []
+    for slot in slots:
+        if slot in meter:
+            recent.append(meter[slot])
+            if len(recent) > window:
+                recent.pop(0)
+        if recent:
+            out[slot] = sorted(recent)[len(recent) // 2]
+    prev = None
+    for slot in slots:
+        if slot in out:
+            if prev is not None and out[slot] < prev:
+                out[slot] = prev
+            prev = out[slot]
+    return out
+
+
 def value_at(slots, values, idx, lookback=3):
     """Last known value at or before idx (point samples, like the raw series)."""
     for back in range(lookback + 1):
@@ -102,6 +127,7 @@ def main():
     slots = list(range(grid_start // STEP, grid_end // STEP + 1))
 
     meter = fetch(args.url, METER, args.start, args.end)
+    meter = sanitize(meter, slots)
     temp = fetch(args.url, TEMP, args.start, args.end)
     print(f"fetched meter={len(meter)} temp={len(temp)} slots={len(slots)}",
           file=sys.stderr)
@@ -133,7 +159,7 @@ def main():
             series["gas:outdoor_temperature_24h_celsius"].append((ts, t24))
         m24 = value_at(slots, meter, idx - DAY, lookback=0)
         if m24 is not None and t24 is not None:
-            c24 = m - m24
+            c24 = max(m - m24, 0)      # the live rule clamps the same way
             n24 = normal(t24)
             series["gas:consumption_24h_m3"].append((ts, c24))
             series["gas:normal_24h_m3"].append((ts, n24))

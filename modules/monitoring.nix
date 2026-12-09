@@ -656,12 +656,22 @@ in
               interval = "5m";
               rules = [
                 {
+                  # Median of the last hour rather than the raw reading. The
+                  # meter occasionally reports garbage for a scrape or two: on
+                  # 2026-12-08 it said 114.4 m³ instead of ~77 030 for ten
+                  # minutes, which a 24 h delta turns into ±77 000 m³ and the
+                  # 7-day mean then shows as a 56x ratio for a week. A median
+                  # ignores short spikes in either direction, and a genuine
+                  # meter reset still comes through, half an hour late.
+                  #
                   # `max` drops the entity/job/instance labels so the rest of
                   # the group can pair it with the temperature series in a
                   # binary operation; there is exactly one gas meter.
                   record = "gas:meter_m3";
                   expr = ''
-                    max(homeassistant_sensor_gas_mu0xb3{entity="sensor.gasmeter_raw"})
+                    max(
+                      quantile_over_time(0.5, homeassistant_sensor_gas_mu0xb3{entity="sensor.gasmeter_raw"}[1h])
+                    )
                   '';
                 }
                 {
