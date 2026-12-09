@@ -22,7 +22,15 @@ Differences from the live rules, all invisible on a chart:
   * the 7-day normal uses the 7-day mean temperature instead of the mean of the
     daily normals (~0.1 m³/d);
   * windows with less than 90 % coverage are skipped instead of publishing a
-    value extrapolated from a partial window.
+    value extrapolated from a partial window;
+  * the meter is filtered like the live `gas:meter_m3` rule — an upper median
+    over the last hour, where the live rule interpolates between the raw samples
+    of that hour — and additionally forced to be non-decreasing. The live rules
+    tolerate a downwards wiggle because every daily difference is clamped
+    individually; here the 7-day figure is one difference over the whole week,
+    so a single wiggle would make it slightly negative. Start the run at least
+    an hour before the first timestamp that has to be correct, so the median
+    window is primed instead of growing from the first sample onwards.
 """
 
 import argparse
@@ -80,22 +88,29 @@ def window_mean(slots, values, upto, n):
     return sum(present) / len(present)
 
 
-def sanitize(meter, slots, window=12):
+def sanitize(meter, slots, window=3600 // STEP):
     """Median-filter the meter and keep it non-decreasing.
 
     The raw series glitches now and then (114.4 m³ instead of ~77 030 for ten
     minutes on 2026-12-08), which a 24 h difference turns into ±77 000 m³. The
-    live rule takes a 1 h median for the same reason; this mirrors it and also
-    enforces monotonicity, which a cumulative meter has by definition.
+    live rule takes the median of the raw samples in the last hour for the same
+    reason, and so does this (over the 12 grid samples of that hour); the
+    window is bounded in time, not in samples, so a gap cannot drag pre-gap
+    readings across it. It also enforces monotonicity, which a cumulative meter
+    has by definition.
+
+    Slots without a sample stay missing: a gap means "unknown", and filling it
+    forward would publish a steadily shrinking 24 h consumption for the length
+    of the outage and then a doubled jump when the meter reports again, where
+    the unfilled series skips the slots and gets the day exactly right.
     """
     out, recent = {}, []
     for slot in slots:
+        cutoff = slot - window + 1
+        recent = [(s, v) for (s, v) in recent if s >= cutoff]
         if slot in meter:
-            recent.append(meter[slot])
-            if len(recent) > window:
-                recent.pop(0)
-        if recent:
-            out[slot] = sorted(recent)[len(recent) // 2]
+            recent.append((slot, meter[slot]))
+            out[slot] = sorted(v for (_, v) in recent)[len(recent) // 2]
     prev = None
     for slot in slots:
         if slot in out:

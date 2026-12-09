@@ -55,9 +55,8 @@ let
   # line is flat at `notHeating`, which is exactly the summer floor. Below 5 °C
   # the same line extrapolates; re-fit both constants once a full heating
   # season has been scraped.
-  # Backfill helper for the gas:* rules. The server has no repo checkout, so
-  # the script and its flattened rule file are shipped in the closure together
-  # (the script resolves the JSON next to itself).
+  # Backfill helper for the gas:* rules. The server has no repo checkout, so the
+  # backfill script is shipped in the closure.
   gasBackfill = pkgs.runCommand "gas-backfill" { } ''
     mkdir -p $out
     cp ${../scripts/backfill-gas-rules.sh} $out/backfill-gas-rules.sh
@@ -971,14 +970,20 @@ in
     # actually reads. Enable it on elserver only (`monitoring.alertEmail`),
     # which also avoids duplicate mails from offsite-backup's Prometheus.
     # ------------------------------------------------------------------
-    # One-off backfill of the `gas` recording rules, so the Grafana dashboard
-    # has history from before the rules existed. Prometheus cannot backfill
+    # Backfill of the `gas` recording rules, so the Grafana dashboard has
+    # history from before the rules existed. Prometheus cannot backfill
     # recording rules itself, and promtool cannot chain rules that read another
-    # recorded series, hence scripts/gas-backfill.rules.json (a flattened copy
-    # of the same rules, documented in the script header).
+    # recorded series, hence scripts/gas-backfill.py, which recomputes the same
+    # 14 series locally (see its header).
+    #
+    # Also the repair path: when a rule changes how the meter series is derived,
+    # the samples it already wrote stay wrong for as long as they are averaged
+    # over (a week, for the 7-day view). Re-running this overwrites them at the
+    # same 5-minute timestamps, so deploy first and then run it again; the
+    # default START covers the whole history.
     #
     # Manual on purpose — it restarts Prometheus and there is nothing to gain
-    # from running it more than once:
+    # from running it on a schedule:
     #
     #   sudo systemctl start prometheus-backfill-gas
     #   journalctl -u prometheus-backfill-gas -f
