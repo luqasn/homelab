@@ -133,6 +133,65 @@ in
           #    http_addr = "127.0.0.1";
         };
       };
+
+      # Grafana 13 does not bundle the Prometheus datasource in its core
+      # plugins any more; it downloads it into ${dataDir}/plugins on first
+      # startup. Pin it from nixpkgs instead, so a deploy is reproducible and
+      # does not depend on grafana.com being reachable at boot.
+      #
+      # This switches Grafana to *only* these plugin directories, so plugins
+      # installed through the UI stop being loaded — add them here instead
+      # (e.g. `pkgs.grafanaPlugins.loki`, `pkgs.grafanaPlugins.tempo`).
+      declarativePlugins = [ pkgs.grafanaPlugins.prometheus ];
+
+      # Datasource and dashboards come from Nix instead of living only in
+      # Grafana's sqlite database, so they survive a wiped dataDir and are
+      # reviewable in git. The dashboard itself lives in
+      # modules/grafana-dashboards/, which the file provider watches.
+      provision = {
+        datasources.settings = {
+          apiVersion = 1;
+          datasources = [
+            {
+              name = "Prometheus";
+              # Fixed uid so the dashboards can reference it; the panels
+              # actually go through the `${datasource}` template variable so
+              # an existing hand-made Prometheus datasource keeps working.
+              uid = "prometheus";
+              type = "prometheus";
+              access = "proxy";
+              url = "http://127.0.0.1:${toString config.services.prometheus.port}";
+              editable = false;
+              # Not default: if this host already has a Prometheus datasource
+              # created in the UI, provisioning logs a "data source with the
+              # same name already exists" error and skips this one, and the
+              # dashboard's variable still resolves to the existing one.
+              isDefault = false;
+              jsonData = {
+                httpMethod = "POST";
+                timeInterval = "1m";
+                # `gas:*_7d` rules average a week of 24 h windows; give the
+                # browser enough time before it gives up on a panel.
+                timeout = "60s";
+              };
+            }
+          ];
+        };
+
+        dashboards.settings = {
+          apiVersion = 1;
+          providers = [
+            {
+              name = "homelab";
+              type = "file";
+              # Edits in the UI would be lost on the next deploy, so make that
+              # explicit instead of silently overwriting them.
+              allowUiUpdates = false;
+              options.path = ./grafana-dashboards;
+            }
+          ];
+        };
+      };
     };
 
     sops.secrets.homeassistant-access-token = {
