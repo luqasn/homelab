@@ -336,7 +336,17 @@ in
         ];
       };
 
-      rules = [
+      # One file per rule group document. `services.prometheus.rules` would
+      # concatenate these JSON documents into a single file, and Prometheus's
+      # rule loader only decodes the FIRST YAML document of a rule file — the
+      # remaining groups were silently dropped, which is why none of the groups
+      # below ever appeared in /api/v1/rules. `ruleFiles` puts each document in
+      # its own file instead. `checkConfig` stays false above because promtool
+      # would need --enable-feature=promql-binop-fill-modifiers for the
+      # offsite-backup rules, so NixOS cannot validate these files at build time.
+      ruleFiles = lib.imap0 (
+        i: body: pkgs.writeText "monitoring-${toString i}.rules.json" body
+      ) [
         (builtins.toJSON {
           groups = [
             {
