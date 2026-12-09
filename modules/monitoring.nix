@@ -34,6 +34,34 @@ let
     regex = "zfs_dataset_(logical_used|referenced|used|written)_bytes;snapshot";
     action = "drop";
   };
+
+  # "Normal" gas consumption as a function of the outdoor temperature, used to
+  # separate weather-driven heating gas from everything else (tap/shower water,
+  # cooking, waste).
+  #
+  # The line is fitted through the 5 °C point from the meter total and the
+  # local weather station:
+  #
+  #   normal(T) = 7.12 + 0.585 · (5 − min(T, 16))   [m³/day]
+  #
+  # Fit data: 51 complete days (18 Oct – 7 Dec 2026) of
+  # delta(homeassistant_sensor_gas_mu0xb3{entity="sensor.gasmeter_raw"}[1d])
+  # against avg_over_time(temperature[1d]), R² = 0.89, residual sigma 0.9 m³/d.
+  # 90 % bootstrap CIs: at5C 6.95–7.30, slope 0.54–0.63.
+  #
+  # The slope is stable, the balance point is not identifiable from ~5 months
+  # of 0–13 °C data (any Tb in 10–16 °C fits equally well and just trades off
+  # against `at5C`), so it is pinned at the conventional 16 °C. Above it the
+  # line is flat at `notHeating`, which is exactly the summer floor. Below 5 °C
+  # the same line extrapolates; re-fit both constants once a full heating
+  # season has been scraped.
+  gasModel = {
+    at5C = "7.12";
+    slope = "0.585";
+    balancePointC = "16";
+    # normal(16 °C) — DHW + cooking, i.e. what is left in summer
+    notHeating = "0.69";
+  };
 in
 {
   options.monitoring.disks = lib.mkOption {
@@ -510,6 +538,180 @@ in
                   for = "5m";
                   labels.severity = "warning";
                   annotations.summary = "Alertmanager on {{ $labels.instance }} is failing to send notifications";
+                }
+              ];
+            }
+          ];
+        })
+
+        # Gas consumption vs. the weather, from the gas meter entity that
+        # Home Assistant already exports (`homeassistant_sensor_gas_mu0xb3` —
+        # HA puts the unit into the metric name, so the μ³ of "m³" shows up as
+        # `mu0xb3`; a unit change on the entity renames the metric).
+        #
+        # Three traps in the source data (all verified against the live
+        # Prometheus):
+        #
+        #  * `increase()` must NOT be used on the meter total. The reading
+        #    wiggles *down* by ~0.2 m³ now and then (rounding/corrections:
+        #    resets() ≈ 35 per day), and every wiggle looks like a counter
+        #    reset, so increase() adds the whole reading (~77 000 m³) each
+        #    time and returns nonsense. delta() over the same window is
+        #    correct, because it only looks at the endpoints.
+        #  * `sensor.gasmeter_rate_per_time_unit` (the m³/h rate sensor) is a
+        #    held gauge: it reports a value at the meter's readout rounds and
+        #    keeps it for hours (37 % of all samples were the same 2.07 m³/h),
+        #    so integrating it overcounts by ~2x. Only the total is
+        #    trustworthy, so the rules diff that instead.
+        #  * `sensor.gasmeter_value` is the last official readout and freezes
+        #    for days between rounds; `sensor.gasmeter_raw` is the live total
+        #    and is the one used here.
+        #
+        # The 24 h window matches how the line was fitted (daily gas vs. daily
+        # mean temperature). `_7d` variants average a week of that so one long
+        # shower or one cold night does not trip an alert.
+        (builtins.toJSON {
+          groups = [
+            {
+              name = "gas";
+              interval = "5m";
+              rules = [
+                {
+                  # `max` drops the entity/job/instance labels so the rest of
+                  # the group can pair it with the temperature series in a
+                  # binary operation; there is exactly one gas meter.
+                  record = "gas:meter_m3";
+                  expr = ''
+                    max(homeassistant_sensor_gas_mu0xb3{entity="sensor.gasmeter_raw"})
+                  '';
+                }
+                {
+                  # Local weather station (not Open-Meteo): same series the
+                  # model was fitted on, so the line stays valid.
+                  record = "gas:outdoor_temperature_celsius";
+                  expr = ''
+                    max(
+                      homeassistant_sensor_temperature_celsius{entity="sensor.wettermessung_temperatur"}
+                    )
+                  '';
+                }
+                {
+                  record = "gas:outdoor_temperature_24h_celsius";
+                  expr = ''
+                    avg_over_time(gas:outdoor_temperature_celsius[24h])
+                  '';
+                }
+                {
+                  record = "gas:consumption_24h_m3";
+                  expr = ''
+                    clamp_min(delta(gas:meter_m3[24h]), 0)
+                  '';
+                }
+                {
+                  # clamp_max caps warm days at the balance point (the line is
+                  # flat above it); below it the same line keeps rising as it
+                  # gets colder. clamp_min here would be the exact opposite
+                  # and would report every day as far above normal.
+                  record = "gas:normal_24h_m3";
+                  expr = ''
+                    ${gasModel.at5C}
+                    + ${gasModel.slope} * (5 - clamp_max(gas:outdoor_temperature_24h_celsius, ${gasModel.balancePointC}))
+                  '';
+                }
+                {
+                  record = "gas:ratio_to_normal";
+                  expr = ''
+                    gas:consumption_24h_m3 / gas:normal_24h_m3
+                  '';
+                }
+                {
+                  record = "gas:excess_24h_m3";
+                  expr = ''
+                    gas:consumption_24h_m3 - gas:normal_24h_m3
+                  '';
+                }
+                {
+                  record = "gas:consumption_7d_m3_per_day";
+                  expr = ''
+                    avg_over_time(gas:consumption_24h_m3[7d])
+                  '';
+                }
+                {
+                  record = "gas:normal_7d_m3_per_day";
+                  expr = ''
+                    avg_over_time(gas:normal_24h_m3[7d])
+                  '';
+                }
+                {
+                  record = "gas:ratio_to_normal_7d";
+                  expr = ''
+                    gas:consumption_7d_m3_per_day / gas:normal_7d_m3_per_day
+                  '';
+                }
+                {
+                  # Heating-only view: subtract the non-heating floor so a
+                  # week of extra hot water does not read as extra heating.
+                  record = "gas:heating_7d_m3_per_day";
+                  expr = ''
+                    clamp_min(gas:consumption_7d_m3_per_day - ${gasModel.notHeating}, 0)
+                  '';
+                }
+                {
+                  record = "gas:heating_normal_7d_m3_per_day";
+                  expr = ''
+                    clamp_min(gas:normal_7d_m3_per_day - ${gasModel.notHeating}, 0)
+                  '';
+                }
+                {
+                  record = "gas:heating_ratio_to_normal_7d";
+                  expr = ''
+                    gas:heating_7d_m3_per_day / gas:heating_normal_7d_m3_per_day
+                  '';
+                }
+                {
+                  # Gas is billed in kWh (Hu = 10.4 kWh/m³ for Erdgas H), and
+                  # that is the unit the utility meter / bills use.
+                  record = "gas:consumption_7d_kwh_per_day";
+                  expr = ''
+                    gas:consumption_7d_m3_per_day * 10.4
+                  '';
+                }
+                {
+                  # Only fires when there is a real heating load to compare
+                  # against, so it stays quiet in summer and on mild weeks.
+                  alert = "GasConsumptionAboveNormal";
+                  expr = ''
+                    gas:heating_ratio_to_normal_7d > 1.3
+                    and
+                    gas:heating_normal_7d_m3_per_day > 1
+                  '';
+                  for = "6h";
+                  labels.severity = "warning";
+                  annotations = {
+                    summary = "Gas heating is {{ $value | humanizePercentage }} of the weather-normalised expectation";
+                    description = ''
+                      The 7-day mean heating gas use (consumption minus the 0.69 m³/day
+                      hot-water floor) is above the normal line
+                      7.12 + 0.585 · (5 − min(T, 16)) m³/day for the current outdoor
+                      temperature. Check the thermostat setpoint, open windows, and the
+                      boiler. The line was fitted on Oct–Dec 2026 data (R² 0.89).
+                    '';
+                  };
+                }
+                {
+                  # Both inputs have dropped out for days at a time before
+                  # (multi-day meter outages, a weather station that stops
+                  # reporting). Without this the gas series above silently
+                  # freeze at their last value and the ratio just goes quiet.
+                  alert = "GasInputStale";
+                  expr = ''
+                    time() - max by (entity) (
+                      homeassistant_last_updated_time_seconds{entity=~"sensor.gasmeter_raw|sensor.wettermessung_temperatur"}
+                    ) > 3 * 3600
+                  '';
+                  for = "1h";
+                  labels.severity = "warning";
+                  annotations.summary = "{{ $labels.entity }} has not reported for {{ $value | humanizeDuration }}";
                 }
               ];
             }
