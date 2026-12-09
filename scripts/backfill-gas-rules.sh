@@ -19,9 +19,19 @@
 #     * the 7-day normal uses the 7-day mean temperature instead of the mean of
 #       the seven daily normals (~0.1 m³/d).
 #
-# Usage, on elserver, after the ruleFiles fix is deployed:
+# Usage — on the Prometheus host, after the ruleFiles fix is deployed. The
+# script is shipped in the system closure as systemd unit
+# `prometheus-backfill-gas` (modules/monitoring.nix), so the server needs no
+# checkout:
 #
-#   sudo nix shell nixpkgs#prometheus.cli -c scripts/backfill-gas-rules.sh
+#   sudo systemctl start prometheus-backfill-gas
+#   journalctl -u prometheus-backfill-gas -f
+#
+# To only generate the blocks (no systemd, no root) run the copy from a
+# checkout instead:
+#
+#   nix shell nixpkgs#prometheus.cli -c \
+#     env DRY_RUN=1 scripts/backfill-gas-rules.sh
 #
 # Prometheus is stopped for the block copy (~10 s), then started again. Samples
 # that already exist stay; the new blocks overlap them and Prometheus merges the
