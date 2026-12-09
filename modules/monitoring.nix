@@ -61,7 +61,7 @@ let
   gasBackfill = pkgs.runCommand "gas-backfill" { } ''
     mkdir -p $out
     cp ${../scripts/backfill-gas-rules.sh} $out/backfill-gas-rules.sh
-    cp ${../scripts/gas-backfill.rules.json} $out/gas-backfill.rules.json
+    cp ${../scripts/gas-backfill.py} $out/gas-backfill.py
     chmod +x $out/backfill-gas-rules.sh
   '';
 
@@ -681,9 +681,16 @@ in
                   '';
                 }
                 {
+                  # The `and` guard skips the value until the window is actually
+                  # covered. Without it the first day after a restart publishes
+                  # a 24 h delta extrapolated from a couple of hours (~12x too
+                  # high), which then poisons the 7-day mean and fires
+                  # GasConsumptionAboveNormal.
                   record = "gas:consumption_24h_m3";
                   expr = ''
                     clamp_min(delta(gas:meter_m3[24h]), 0)
+                    and on()
+                    count_over_time(gas:meter_m3[24h]) > 250
                   '';
                 }
                 {
@@ -710,9 +717,14 @@ in
                   '';
                 }
                 {
+                  # Same idea for the week: a 7-day mean computed from two hours
+                  # of samples is meaningless, so stay quiet until ~6 days of
+                  # daily values exist.
                   record = "gas:consumption_7d_m3_per_day";
                   expr = ''
                     avg_over_time(gas:consumption_24h_m3[7d])
+                    and on()
+                    count_over_time(gas:consumption_24h_m3[7d]) > 1700
                   '';
                 }
                 {
@@ -973,6 +985,7 @@ in
         pkgs.findutils
         pkgs.systemd
         pkgs.prometheus.cli
+        pkgs.python3
       ];
       environment = {
         PROM_URL = "http://127.0.0.1:${toString config.services.prometheus.port}";

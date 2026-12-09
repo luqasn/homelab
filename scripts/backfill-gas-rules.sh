@@ -1,37 +1,33 @@
 #!/usr/bin/env bash
 # Backfill the gas:* recording rules so the Grafana "Gas vs. weather" dashboard
-# has history the moment it is deployed, instead of starting from zero.
+# has history from before the rules existed.
 #
-# Why not backfill the deployed rule file directly:
-#   promtool evaluates every recording rule by querying the Prometheus API and
-#   does NOT see the blocks it just wrote. In modules/monitoring.nix most gas
-#   rules read another recorded series (gas:meter_m3, gas:consumption_24h_m3,
-#   ...), which has no samples before the rules were first evaluated, so those
-#   rules come back empty for the backfill window. Verified: only
-#   gas:meter_m3 and gas:outdoor_temperature_celsius survive a direct backfill.
+# Two things make the obvious approach unusable:
 #
-#   scripts/gas-backfill.rules.json is the same rule set with those dependencies
-#   flattened: every expression reads the raw Home Assistant series directly, so
-#   one pass produces the whole history. Two details differ from the live rules
-#   and are invisible on a chart:
-#     * 7-day consumption is delta(meter[7d])/7, which is exactly the mean of
-#       the seven trailing 24 h deltas the live rules average;
-#     * the 7-day normal uses the 7-day mean temperature instead of the mean of
-#       the seven daily normals (~0.1 m³/d).
+#  * `promtool tsdb create-blocks-from rules` evaluates each rule through the
+#    Prometheus API and does not see the blocks it just wrote, so every rule
+#    that reads another recorded series (gas:consumption_24h_m3, the normals,
+#    everything 7d) comes back empty. Verified: only gas:meter_m3 and
+#    gas:outdoor_temperature_celsius survived.
+#  * Prometheus only looks back 5 minutes from each evaluation timestamp, so
+#    hourly samples are invisible to a Grafana panel that steps every 30
+#    minutes. Verified: 1 visible point out of 1440.
+#
+# gas-backfill.py therefore fetches the two raw Home Assistant series once and
+# computes the same 14 series locally on the same 5-minute grid the live rules
+# run on; this script imports them as TSDB blocks.
 #
 # Usage — on the Prometheus host, after the ruleFiles fix is deployed. The
-# script is shipped in the system closure as systemd unit
-# `prometheus-backfill-gas` (modules/monitoring.nix), so the server needs no
-# checkout:
+# script is shipped in the closure as systemd unit `prometheus-backfill-gas`
+# (modules/monitoring.nix), so the server needs no checkout:
 #
 #   sudo systemctl start prometheus-backfill-gas
 #   journalctl -u prometheus-backfill-gas -f
 #
-# To only generate the blocks (no systemd, no root) run the copy from a
-# checkout instead:
+# Blocks only (no root, no systemd), from a checkout:
 #
-#   nix shell nixpkgs#prometheus.cli -c \
-#     env DRY_RUN=1 scripts/backfill-gas-rules.sh
+#   nix run nixpkgs#python3 -- scripts/gas-backfill.py --url http://127.0.0.1:9001 \
+#     --start "$(date -d 2026-09-20 +%s)" --end "$(date +%s)" > /tmp/gas.om
 #
 # Prometheus is stopped for the block copy (~10 s), then started again. Samples
 # that already exist stay; the new blocks overlap them and Prometheus merges the
@@ -43,21 +39,17 @@ DATA_DIR=${DATA_DIR:-/var/lib/prometheus2/data}
 # First day the gas meter was scraped into Prometheus. Earlier days have no
 # meter data, so there is nothing to backfill.
 START=${START:-2026-09-20T00:00:00Z}
-# Stop 3h short of now: that window is covered by the live rules, and leaving it
-# to them avoids a block that overlaps the head block for no benefit.
+# Stop 3h short of now: that window is covered by the live rules.
 END=${END:-$(date -u -d '-3 hours' +%Y-%m-%dT%H:%M:%SZ)}
 
 here=$(dirname "$(readlink -f "$0")")
-rules=$here/gas-backfill.rules.json
 
-command -v promtool >/dev/null || {
-  echo "promtool not found — run this inside 'nix shell nixpkgs#prometheus.cli'" >&2
-  exit 1
-}
-[ -f "$rules" ] || {
-  echo "missing $rules" >&2
-  exit 1
-}
+for bin in promtool python3; do
+  command -v "$bin" >/dev/null || {
+    echo "$bin not found on PATH" >&2
+    exit 1
+  }
+done
 
 work=$(mktemp -d /var/tmp/gas-backfill.XXXXXX)
 cleanup() {
@@ -67,19 +59,23 @@ cleanup() {
 }
 trap cleanup EXIT
 
-echo "backfilling $START .. $END (this takes a few minutes)"
-promtool tsdb create-blocks-from rules \
-  --quiet --url="$PROM_URL" --start="$START" --end="$END" \
-  --output-dir="$work" "$rules"
+echo "computing gas:* from $START to $END"
+python3 "$here/gas-backfill.py" \
+  --url "$PROM_URL" \
+  --start "$(date -u -d "$START" +%s)" \
+  --end "$(date -u -d "$END" +%s)" > "$work/gas.om"
 
-mapfile -t blocks < <(find "$work" -mindepth 1 -maxdepth 1 -type d | sort)
+echo "importing $(( $(wc -l < "$work/gas.om") )) samples as TSDB blocks"
+promtool tsdb create-blocks-from openmetrics "$work/gas.om" "$work/blocks" >/dev/null
+
+mapfile -t blocks < <(find "$work/blocks" -mindepth 1 -maxdepth 1 -type d | sort)
 [ "${#blocks[@]}" -gt 0 ] || {
-  echo "no blocks produced — is the Prometheus reachable at $PROM_URL?" >&2
+  echo "promtool produced no blocks — is $PROM_URL reachable?" >&2
   exit 1
 }
 
 if [ "${DRY_RUN:-0}" = 1 ]; then
-  echo "DRY_RUN: ${#blocks[@]} blocks left in $work"
+  echo "DRY_RUN: ${#blocks[@]} blocks in $work/blocks, nothing installed"
   trap - EXIT
   exit 0
 fi
@@ -89,7 +85,7 @@ fi
   exit 1
 }
 
-echo "moving ${#blocks[@]} blocks into $DATA_DIR"
+echo "installing ${#blocks[@]} blocks into $DATA_DIR"
 systemctl stop prometheus
 for b in "${blocks[@]}"; do
   cp -r "$b" "$DATA_DIR/"
