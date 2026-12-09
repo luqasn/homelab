@@ -218,8 +218,12 @@ in
   # and is not duplicated on offsite-backup.
   # ------------------------------------------------------------------
 
-  services.prometheus.rules = [
-    (builtins.toJSON {
+  # `ruleFiles` rather than `rules`: the latter concatenates every entry into
+  # one file and Prometheus only reads the first YAML document of a rule file,
+  # so this group would shadow (or be shadowed by) the groups from
+  # modules/monitoring.nix. One document per file avoids that entirely.
+  services.prometheus.ruleFiles = [
+    (pkgs.writeText "offsite-backup.rules.json" (builtins.toJSON {
       groups = [
         {
           name = "offsite-backup";
@@ -332,7 +336,7 @@ in
           ];
         }
       ];
-    })
+    }))
   ];
 
   systemd.timers.offsite-backup = {
