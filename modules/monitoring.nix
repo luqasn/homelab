@@ -39,28 +39,41 @@ let
   # separate weather-driven heating gas from everything else (tap/shower water,
   # cooking, waste).
   #
-  #   normal(T) = 7.29 + 0.585 · (5 − min(T, 16))   [m³/day]
+  #   normal(T, d) = 0.86 + s(d) · max(16 − T, 0)                [m³/day]
+  #   s(d)         = 0.475 − 0.112 · cos(2π · (d − 169) / 365.25)
   #
-  # Fit data: 649 complete days (1 Mar 2025 – 10 Dec 2026) of the cumulative
-  # meter, against Open-Meteo Hamburg before 2026-09-20 and the local station
-  # after it (the grid runs +0.22 K warmer than the station; that offset is
-  # applied). Everything before 2025-03-01 in the available export was withdrawn
-  # as unreliable, so this is one winter plus two shoulders.
+  # T is the 24 h mean outdoor temperature and d the day of the year (UTC). The
+  # heating slope follows the sun: 0.363 m³/day per K around the summer
+  # solstice (d = 169, 18 Jun; the fit found that phase on its own, 95 % CI
+  # 159–176) and 0.587 in mid-December. A single line could not hold both: at
+  # the same temperature the house needs ~1 m³/day less in April than in
+  # December, so one line read spring as savings and winter as overuse.
   #
-  # Measured daily means by temperature bin (m³/day): ≤ −2 °C 11.3, 0 °C 10.1,
-  # 2 °C 8.7, 4 °C 7.8, 6 °C 6.3, 8 °C 4.9, 10 °C 3.8, 12 °C 3.1, 14 °C 1.6,
-  # ≥ 17 °C 0.9. The slope is well determined (0.585) and the free fit returns
-  # 0.567; what the data did correct is the floor — the summer level is 0.86,
-  # not 0.69, and since most days are mild that was the whole error. Setting
-  # `notHeating` to it (and `at5C` to 7.29 so the line stays continuous at the
-  # balance point) takes the median |ratio − 1| over the 649 days from 17.6 %
-  # to 12.2 %, with the residual spread unchanged (σ 0.88 m³/day).
+  # Fit data: daily meter differences, 1 Mar 2025 – 9 Dec 2026, against
+  # Open-Meteo Hamburg before 2026-09-20 and the local station after it (the
+  # grid runs +0.22 K warmer than the station; that offset is applied).
+  # Everything before 2025-03-01 in the available export was withdrawn as
+  # unreliable. 565 days after leaving out
+  #  * 20 Sep – 5 Nov 2026: the heating was failing (meter flat for hours, the
+  #    house cooling down) until the repair on 6 Nov;
+  #  * 3 Oct – 5 Nov 2025: ~1 m³/day above every candidate model on nearly every
+  #    day. From 23 Oct the living room ran at ~20.4 °C with afternoon peaks of
+  #    21–23 °C (heating set high) and the excess ends mid-November when that
+  #    stops; before 23 Oct its sensor was outdoors (mid-Jul – 22 Oct 2025), so
+  #    the first half has no indoor reading to explain it. Left out so it stays
+  #    visible as an outlier (ratio 1.32) instead of being fitted away;
+  #  * days on which the meter did not move for more than 6 h (outages).
   #
-  # The balance point is not identifiable (any Tb in 10–16 °C fits about equally
-  # well and trades off against `at5C`), so it stays at the conventional 16 °C.
-  # The line over-predicts the few days below −5 °C by ~1.7 m³/day (the real
-  # curve flattens out there, 11.3 m³/day); capping it changed the ratio error
-  # by 0.1 points, so it is not worth the extra rule surface.
+  # The floor is pinned at the observed summer level (median 0.85, 0.86 used)
+  # so the heating/hot-water split does not move; the slope terms are least
+  # squares on top of it (95 % CI: 0.46–0.49 and 0.09–0.14). RMSE 0.59 m³/day
+  # over all fitted days and 0.74 on heating days (T < 14 °C), against 0.95 for
+  # the previous single line 7.29 + 0.585 · (5 − min(T, 16)). Monthly mean
+  # residuals on heating days stay within ±0.3 m³/day. 16 °C as the balance
+  # point is conventional; the data cannot tell 14–16 °C apart.
+  #
+  # The fitted period reads, as 24 h consumption over normal: Nov–Dec 2025 and
+  # Nov–Dec 2026 1.03 each, spring 2025 1.11, spring 2026 0.95, Oct 2025 1.32.
   # Backfill helper for the gas:* rules. The server has no repo checkout, so the
   # backfill script is shipped in the closure.
   gasBackfill = pkgs.runCommand "gas-backfill" { } ''
@@ -72,12 +85,20 @@ let
   '';
 
   gasModel = {
-    at5C = "7.29";
-    slope = "0.585";
+    # Heating slope in m³/day per K below the balance point: mean, the swing
+    # around it, and the day of the year it bottoms out.
+    slope = "0.475";
+    slopeSwing = "0.112";
+    slopeMinDay = "169";
     balancePointC = "16";
-    # normal(16 °C) = the observed summer floor (DHW + cooking). Keep
-    # at5C − slope·11 equal to this or the line jumps at the balance point.
+    # The observed summer floor (DHW + cooking), i.e. normal() above the
+    # balance point.
     notHeating = "0.86";
+    # The heating ratio is noise when there is hardly any heating to compare
+    # against: at a 1 m³/day threshold the alert would have fired on 20 days in
+    # April and May 2025. At 2 m³/day 3 of them remain (23–25 Apr) and
+    # Oct 2025 is still flagged.
+    minHeatingNormal = "2";
     # A real day is 3-15 m³; anything above this is a glitched reading.
     maxDailyM3 = "60";
   };
@@ -730,14 +751,19 @@ in
                   '';
                 }
                 {
-                  # clamp_max caps warm days at the balance point (the line is
-                  # flat above it); below it the same line keeps rising as it
-                  # gets colder. clamp_min here would be the exact opposite
-                  # and would report every day as far above normal.
+                  # clamp_min makes warm days contribute no heating (the line
+                  # is flat at the floor above the balance point). Both sides
+                  # of the product carry no labels — day_of_year() is built
+                  # from vector(time()) and the temperature went through max()
+                  # — so they match one-to-one.
                   record = "gas:normal_24h_m3";
                   expr = ''
-                    ${gasModel.at5C}
-                    + ${gasModel.slope} * (5 - clamp_max(gas:outdoor_temperature_24h_celsius, ${gasModel.balancePointC}))
+                    ${gasModel.notHeating}
+                    + (
+                        ${gasModel.slope}
+                        - ${gasModel.slopeSwing} * cos(2 * pi() * (day_of_year() - ${gasModel.slopeMinDay}) / 365.25)
+                      )
+                      * clamp_min(${gasModel.balancePointC} - gas:outdoor_temperature_24h_celsius, 0)
                   '';
                 }
                 {
@@ -810,7 +836,7 @@ in
                   expr = ''
                     gas:heating_ratio_to_normal_7d > 1.3
                     and
-                    gas:heating_normal_7d_m3_per_day > 1
+                    gas:heating_normal_7d_m3_per_day > ${gasModel.minHeatingNormal}
                   '';
                   for = "6h";
                   labels.severity = "warning";
@@ -818,10 +844,11 @@ in
                     summary = "Gas heating is {{ $value | humanizePercentage }} of the weather-normalised expectation";
                     description = ''
                       The 7-day mean heating gas use (consumption minus the 0.86 m³/day
-                      hot-water floor) is above the normal line
-                      7.29 + 0.585 · (5 − min(T, 16)) m³/day for the current outdoor
-                      temperature. Check the thermostat setpoint, open windows, and the
-                      boiler. The line was fitted on 649 days (Mar 2025 – Dec 2026).
+                      hot-water floor) is above the normal curve
+                      0.86 + (0.475 − 0.112 · cos(2π · (day − 169) / 365.25)) · max(16 − T, 0)
+                      m³/day for the current outdoor temperature and time of year. Check
+                      the thermostat setpoint, open windows, and the boiler. The curve
+                      was fitted on 565 days (Mar 2025 – Dec 2026).
                     '';
                   };
                 }
