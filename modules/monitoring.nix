@@ -70,6 +70,8 @@ let
     balancePointC = "16";
     # normal(16 °C) — DHW + cooking, i.e. what is left in summer
     notHeating = "0.69";
+    # A real day is 3-15 m³; anything above this is a glitched reading.
+    maxDailyM3 = "60";
   };
 in
 {
@@ -695,11 +697,20 @@ in
                   # a 24 h delta extrapolated from a couple of hours (~12x too
                   # high), which then poisons the 7-day mean and fires
                   # GasConsumptionAboveNormal.
+                  #
+                  # The second `and` drops implausible differences: a real day
+                  # is 3-15 m³, so a jump of 60 m³ or more is a glitched meter
+                  # reading (2026-10-21: +1068 m³ for 45 min, which the 1 h
+                  # median follows, and a single such sample then sits in the
+                  # 7-day mean for a week and reports 56x normal). Dropping the
+                  # sample keeps the day out of the mean instead of poisoning it.
                   record = "gas:consumption_24h_m3";
                   expr = ''
                     clamp_min(delta(gas:meter_m3[24h]), 0)
                     and on()
                     count_over_time(gas:meter_m3[24h]) > 250
+                    and on()
+                    delta(gas:meter_m3[24h]) < ${gasModel.maxDailyM3}
                   '';
                 }
                 {
@@ -997,6 +1008,7 @@ in
       path = [
         pkgs.bash
         pkgs.coreutils
+        pkgs.curl
         pkgs.findutils
         pkgs.systemd
         pkgs.prometheus.cli

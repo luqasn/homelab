@@ -41,15 +41,53 @@ DATA_DIR=${DATA_DIR:-/var/lib/prometheus2/data}
 START=${START:-2026-09-20T00:00:00Z}
 # Stop 3h short of now: that window is covered by the live rules.
 END=${END:-$(date -u -d '-3 hours' +%Y-%m-%dT%H:%M:%SZ)}
+# Set FORCE=1 only when the gas:* samples in the window have been deleted (or
+# tombstoned through /api/v1/admin/tsdb/delete_series) and this run is the
+# replacement. Without it the run stops: see the overlap check below.
+FORCE=${FORCE:-0}
 
 here=$(dirname "$(readlink -f "$0")")
 
-for bin in promtool python3; do
+for bin in curl promtool python3; do
   command -v "$bin" >/dev/null || {
     echo "$bin not found on PATH" >&2
     exit 1
   }
 done
+
+# Refuse to write blocks that overlap existing gas:* samples. Prometheus does
+# not de-duplicate overlapping blocks consistently — an instant query and a
+# `*_over_time()` over the same window can return samples from different blocks
+# — so a second run over the same range does not replace the first one, it
+# interleaves with it and every gas rule then mixes both. That is how one
+# garbage meter reading (2026-10-21) survived three runs and turned the whole
+# history into a flat line.
+start_s=$(date -u -d "$START" +%s)
+end_s=$(date -u -d "$END" +%s)
+existing=$(curl -sfG "$PROM_URL/api/v1/query" \
+  --data-urlencode "query=count_over_time(gas:meter_m3[$((end_s - start_s))s])" \
+  --data-urlencode "time=$end_s" \
+  | python3 -c 'import json,sys; r=json.load(sys.stdin)["data"]["result"]; print(int(sum(float(x["value"][1]) for x in r)))' 2>/dev/null) || {
+  echo "cannot read $PROM_URL to check for existing gas:* samples; set FORCE=1 if you are sure the range is empty" >&2
+  exit 1
+}
+if [ "$existing" -gt 0 ] && [ "$FORCE" != 1 ]; then
+  cat >&2 <<EOF
+refusing to run: $existing gas:meter_m3 samples already exist between $START and $END.
+
+Prometheus does not merge overlapping blocks reliably, so writing this range a
+second time would mix the old and the new values in every query instead of
+replacing them. Decide what should happen to the existing data first:
+
+  * keep it and backfill only the range before it (move START/END), or
+  * delete the gas:* history and backfill it again, e.g.
+      curl -XPOST 'http://127.0.0.1:9001/api/v1/admin/tsdb/delete_series?match[]=gas:meter_m3&start=$START&end=$END'
+    (needs --web.enable-admin-api), or remove the blocks that hold only the
+    gas:* series (they have ~14 series, unlike the live blocks) and then re-run
+    with FORCE=1.
+EOF
+  exit 1
+fi
 
 work=$(mktemp -d /var/tmp/gas-backfill.XXXXXX)
 cleanup() {
