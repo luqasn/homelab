@@ -97,15 +97,21 @@ def read_history_csv(path):
 
 
 def read_statistics(path):
-    """Long-term statistics, JSON or CSV → [(epoch, cumulative total)]."""
+    """Long-term statistics, JSON/CSV/pipe-separated → [(epoch, total)].
+
+    Accepts what `sqlite3` actually prints, which is not always a pretty CSV:
+    no header, `|` as the separator, and whatever extra columns the query
+    selected. With a header the columns are used by name (`start`/`start_ts`,
+    `sum`); without one the first parseable timestamp and the last numeric
+    field of each row are used.
+    """
     if path.endswith(".json"):
         raw = json.load(open(path))
         if isinstance(raw, dict) and "hourly" in raw:
             raise SystemExit(f"{path}: that is an Open-Meteo file, pass it to --temp")
-        # websocket payload: {statistic_id: [rows]} or a bare list of rows
         rows = None
         if isinstance(raw, dict):
-            for key, value in raw.items():
+            for value in raw.values():
                 if isinstance(value, list):
                     rows = value
                     break
@@ -113,15 +119,43 @@ def read_statistics(path):
             rows = raw
         if rows is None:
             raise SystemExit(f"{path}: no statistics rows found")
-        entries = [(epoch(r["start"]), number(r.get("sum"))) for r in rows]
+        points = [(epoch(r["start"]), number(r.get("sum"))) for r in rows]
+        entries = [(t, v) for t, v in points if v is not None]
     else:
-        with open(path, newline="") as handle:
-            entries = [(epoch(r["start"]), number(r.get("sum"))) for r in csv.DictReader(handle)]
-    points = [(t, v) for t, v in entries if v is not None]
+        with open(path) as handle:
+            lines = [line.rstrip("\n") for line in handle if line.strip()]
+        if not lines:
+            raise SystemExit(f"{path}: empty")
+        delimiter = max(",|\t;", key=lines[0].count)
+        rows = [[field.strip().strip('"') for field in line.split(delimiter)] for line in lines]
+        names = [field.lower() for field in rows[0]]
 
-    # `sum` is already the cumulative total for a total_increasing sensor (the
-    # common case). Some exports only carry `change` per period; a running sum
-    # of those is the same total up to the (irrelevant) offset.
+        def stamp_of(fields):
+            for field in fields:
+                try:
+                    return epoch(field)
+                except (ValueError, TypeError):
+                    continue
+            return None
+
+        if "sum" in names:
+            time_index = next((names.index(n) for n in ("start", "start_ts", "time") if n in names), 0)
+            entries = [(stamp_of([row[time_index]]), number(row[names.index("sum")]))
+                       for row in rows[1:]]
+        else:
+            if stamp_of(rows[0]) is not None:      # no header after all
+                body = rows
+            else:
+                body = rows[1:]
+            entries = []
+            for row in body:
+                stamp = stamp_of(row)
+                values = [number(field) for field in row]
+                numbers = [v for v in values if v is not None]
+                entries.append((stamp, numbers[-1] if numbers else None))
+        entries = [(t, v) for t, v in entries if t is not None and v is not None]
+
+    points = entries
     if len(points) > 1 and not any(b[1] > a[1] for a, b in zip(points, points[1:])):
         print(f"  {path}: statistics look like per-period changes, summing them",
               file=sys.stderr)
