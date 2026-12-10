@@ -22,7 +22,15 @@ Differences from the live rules, all invisible on a chart:
   * the 7-day normal uses the 7-day mean temperature instead of the mean of the
     daily normals (~0.1 m³/d);
   * windows with less than 90 % coverage are skipped instead of publishing a
-    value extrapolated from a partial window.
+    value extrapolated from a partial window;
+  * the meter is filtered like the live `gas:meter_m3` rule — an upper median
+    over the last hour, where the live rule interpolates between the raw samples
+    of that hour — and additionally forced to be non-decreasing. The live rules
+    tolerate a downwards wiggle because every daily difference is clamped
+    individually; here the 7-day figure is one difference over the whole week,
+    so a single wiggle would make it slightly negative. Start the run at least
+    an hour before the first timestamp that has to be correct, so the median
+    window is primed instead of growing from the first sample onwards.
 """
 
 import argparse
@@ -80,6 +88,38 @@ def window_mean(slots, values, upto, n):
     return sum(present) / len(present)
 
 
+def sanitize(meter, slots, window=3600 // STEP):
+    """Median-filter the meter and keep it non-decreasing.
+
+    The raw series glitches now and then (114.4 m³ instead of ~77 030 for ten
+    minutes on 2026-12-08), which a 24 h difference turns into ±77 000 m³. The
+    live rule takes the median of the raw samples in the last hour for the same
+    reason, and so does this (over the 12 grid samples of that hour); the
+    window is bounded in time, not in samples, so a gap cannot drag pre-gap
+    readings across it. It also enforces monotonicity, which a cumulative meter
+    has by definition.
+
+    Slots without a sample stay missing: a gap means "unknown", and filling it
+    forward would publish a steadily shrinking 24 h consumption for the length
+    of the outage and then a doubled jump when the meter reports again, where
+    the unfilled series skips the slots and gets the day exactly right.
+    """
+    out, recent = {}, []
+    for slot in slots:
+        cutoff = slot - window + 1
+        recent = [(s, v) for (s, v) in recent if s >= cutoff]
+        if slot in meter:
+            recent.append((slot, meter[slot]))
+            out[slot] = sorted(v for (_, v) in recent)[len(recent) // 2]
+    prev = None
+    for slot in slots:
+        if slot in out:
+            if prev is not None and out[slot] < prev:
+                out[slot] = prev
+            prev = out[slot]
+    return out
+
+
 def value_at(slots, values, idx, lookback=3):
     """Last known value at or before idx (point samples, like the raw series)."""
     for back in range(lookback + 1):
@@ -102,6 +142,7 @@ def main():
     slots = list(range(grid_start // STEP, grid_end // STEP + 1))
 
     meter = fetch(args.url, METER, args.start, args.end)
+    meter = sanitize(meter, slots)
     temp = fetch(args.url, TEMP, args.start, args.end)
     print(f"fetched meter={len(meter)} temp={len(temp)} slots={len(slots)}",
           file=sys.stderr)
@@ -133,7 +174,7 @@ def main():
             series["gas:outdoor_temperature_24h_celsius"].append((ts, t24))
         m24 = value_at(slots, meter, idx - DAY, lookback=0)
         if m24 is not None and t24 is not None:
-            c24 = m - m24
+            c24 = max(m - m24, 0)      # the live rule clamps the same way
             n24 = normal(t24)
             series["gas:consumption_24h_m3"].append((ts, c24))
             series["gas:normal_24h_m3"].append((ts, n24))
