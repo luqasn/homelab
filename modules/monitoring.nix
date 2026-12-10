@@ -282,7 +282,15 @@ in
       # series count), and leave `retentionSize` unset so time is the only limit.
       retentionTime = "3y";
 
-      extraFlags = [ "--enable-feature=promql-binop-fill-modifiers" ];
+      extraFlags = [
+        "--enable-feature=promql-binop-fill-modifiers"
+        # Needed by prometheus-backfill-gas-reset, which tombstones the gas:*
+        # history before importing rebuilt blocks. The API listens on
+        # 127.0.0.1 and is proxied by the internal vhost like the UI, so this
+        # only lets someone who can already open Prometheus overwrite metric
+        # data.
+        "--web.enable-admin-api"
+      ];
       exporters = lib.mkMerge [
         {
           node = {
@@ -987,17 +995,27 @@ in
     # recorded series, hence scripts/gas-backfill.py, which recomputes the same
     # 14 series locally (see its header).
     #
-    # Also the repair path: when a rule changes how the meter series is derived,
-    # the samples it already wrote stay wrong for as long as they are averaged
-    # over (a week, for the 7-day view). Re-running this overwrites them at the
-    # same 5-minute timestamps, so deploy first and then run it again; the
-    # default START covers the whole history.
+    # Two units, both manual and both stopped short of `now` so they never
+    # overlap the live rules:
     #
-    # Manual on purpose — it restarts Prometheus and there is nothing to gain
-    # from running it on a schedule:
+    #   prometheus-backfill-gas         write the gas:* history for [START, END)
+    #   prometheus-backfill-gas-reset   delete the gas:* history through the
+    #                                   admin API first, then do the same
+    #
+    # Use the plain one to extend the history. Use the reset one only when the
+    # existing gas:* samples are wrong: a rule change that alters how the meter
+    # series is derived, or a glitched reading that got recorded. Re-running the
+    # plain unit over existing samples is refused on purpose — Prometheus does
+    # not de-duplicate overlapping blocks, so a second backfill interleaves with
+    # the first instead of replacing it, and every query over the range then
+    # mixes both (an instant query and a `*_over_time()` can disagree). The
+    # reset unit runs the delete_series admin API (hence
+    # `--web.enable-admin-api`, localhost + the internal vhost, no worse than
+    # the UI that is already reachable there).
     #
     #   sudo systemctl start prometheus-backfill-gas
-    #   journalctl -u prometheus-backfill-gas -f
+    #   sudo systemctl start prometheus-backfill-gas-reset
+    #   journalctl -u prometheus-backfill-gas[-reset] -f
     #
     # Note the deliberate absence of Requires/PartOf: the script stops
     # prometheus.service itself, and a dependency would make systemd tear this
@@ -1020,8 +1038,40 @@ in
       };
       serviceConfig = {
         Type = "oneshot";
-        RemainAfterExit = true;
-        # 80 days at 1h resolution against localhost: minutes, not seconds.
+        # Not RemainAfterExit: a one-shot that is meant to be re-run after a
+        # rule change has to be startable again, and with RemainAfterExit=true
+        # `systemctl start` silently does nothing on the second run.
+        RemainAfterExit = false;
+        # 80 days at 5-minute resolution against localhost: minutes, not seconds.
+        TimeoutStartSec = "1h";
+        ExecStart = "${gasBackfill}/backfill-gas-rules.sh";
+      };
+    };
+
+    # Same script, but it deletes the gas:* history (to *now*, so the 24 h/7 d
+    # samples that the live rules derived from the bad data go as well) before
+    # importing the rebuilt blocks. This is the repair path after a bad reading
+    # was recorded or a rule changed; see the comment above the other unit.
+    systemd.services.prometheus-backfill-gas-reset = lib.mkIf config.services.prometheus.enable {
+      description = "Delete and rebuild the gas:* Prometheus history from the Home Assistant series";
+      after = [ "prometheus.service" ];
+      path = [
+        pkgs.bash
+        pkgs.coreutils
+        pkgs.curl
+        pkgs.findutils
+        pkgs.systemd
+        pkgs.prometheus.cli
+        pkgs.python3
+      ];
+      environment = {
+        PROM_URL = "http://127.0.0.1:${toString config.services.prometheus.port}";
+        DATA_DIR = "/var/lib/${config.services.prometheus.stateDir}/data";
+        DELETE_EXISTING = "1";
+      };
+      serviceConfig = {
+        Type = "oneshot";
+        RemainAfterExit = false;
         TimeoutStartSec = "1h";
         ExecStart = "${gasBackfill}/backfill-gas-rules.sh";
       };

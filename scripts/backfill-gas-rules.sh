@@ -45,6 +45,11 @@ END=${END:-$(date -u -d '-3 hours' +%Y-%m-%dT%H:%M:%SZ)}
 # tombstoned through /api/v1/admin/tsdb/delete_series) and this run is the
 # replacement. Without it the run stops: see the overlap check below.
 FORCE=${FORCE:-0}
+# Set DELETE_EXISTING=1 to delete the gas:* history through the admin API
+# before writing the blocks (needs --web.enable-admin-api). The systemd unit
+# prometheus-backfill-gas-reset does this; it is the repair path, not the
+# normal one.
+DELETE_EXISTING=${DELETE_EXISTING:-0}
 
 here=$(dirname "$(readlink -f "$0")")
 
@@ -64,6 +69,31 @@ done
 # history into a flat line.
 start_s=$(date -u -d "$START" +%s)
 end_s=$(date -u -d "$END" +%s)
+
+if [ "$DELETE_EXISTING" = 1 ]; then
+  # Delete up to *now*, not to $END: the live rules kept computing
+  # gas:consumption_24h_m3 & co. from the poisoned samples until this moment,
+  # so those samples are wrong even though they are newer than the window that
+  # is about to be rewritten. They are recreated from clean data within 24 h.
+  del_end=${DELETE_END:-$(date -u +%s)}
+  echo "deleting gas:* samples from $START to $(date -u -d "@$del_end" +%Y-%m-%dT%H:%M:%SZ)"
+  curl -sfXPOST -G "$PROM_URL/api/v1/admin/tsdb/delete_series" \
+    --data-urlencode 'match[]={__name__=~"gas:.*"}' \
+    --data-urlencode "start=$start_s" \
+    --data-urlencode "end=$del_end" \
+    || {
+      echo "delete_series failed — is --web.enable-admin-api set?" >&2
+      exit 1
+    }
+  # Physically drop the tombstoned samples so the imported blocks are the only
+  # copy and nothing has to be merged later.
+  curl -sfXPOST "$PROM_URL/api/v1/admin/tsdb/clean_tombstones" || {
+    echo "clean_tombstones failed" >&2
+    exit 1
+  }
+  echo "gas:* history deleted, rebuilding it from the raw Home Assistant series"
+fi
+
 existing=$(curl -sfG "$PROM_URL/api/v1/query" \
   --data-urlencode "query=count_over_time(gas:meter_m3[$((end_s - start_s))s])" \
   --data-urlencode "time=$end_s" \
@@ -80,11 +110,10 @@ second time would mix the old and the new values in every query instead of
 replacing them. Decide what should happen to the existing data first:
 
   * keep it and backfill only the range before it (move START/END), or
-  * delete the gas:* history and backfill it again, e.g.
-      curl -XPOST 'http://127.0.0.1:9001/api/v1/admin/tsdb/delete_series?match[]=gas:meter_m3&start=$START&end=$END'
-    (needs --web.enable-admin-api), or remove the blocks that hold only the
-    gas:* series (they have ~14 series, unlike the live blocks) and then re-run
-    with FORCE=1.
+  * delete the gas:* history and rebuild it: either set DELETE_EXISTING=1
+    (systemd unit prometheus-backfill-gas-reset, needs --web.enable-admin-api)
+    or remove the blocks that hold only the gas:* series (they have ~14
+    series, unlike the live blocks) and then re-run with FORCE=1.
 EOF
   exit 1
 fi
