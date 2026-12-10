@@ -19,8 +19,8 @@ Differences from the live rules, all invisible on a chart:
   * the 24 h / 7 d values are exact meter differences instead of
     delta()/avg_over_time() over a recorded series (the 7-day figure is exactly
     the mean of the seven trailing daily differences);
-  * the 7-day normal uses the 7-day mean temperature instead of the mean of the
-    daily normals (~0.1 m³/d);
+  * the 7-day normal uses the 7-day mean temperature and today's slope instead
+    of the mean of the daily normals (~0.1 m³/d);
   * windows with less than 90 % coverage are skipped instead of publishing a
     value extrapolated from a partial window;
   * the meter is filtered like the live `gas:meter_m3` rule — an upper median
@@ -35,7 +35,9 @@ Differences from the live rules, all invisible on a chart:
 """
 
 import argparse
+import datetime
 import json
+import math
 import sys
 import urllib.parse
 import urllib.request
@@ -48,8 +50,9 @@ MAX_STEP = 30.0               # m³; a whole cold day is ~25, a glitch is >1000
 REBASE_AFTER = 7200           # s a new level must persist before it is believed
 MAX_DAILY = 60.0               # m³/day; the same ceiling as the live 24 h rule
 
-AT_5C = 7.29                   # keep in sync with gasModel in modules/monitoring.nix
-SLOPE = 0.585
+SLOPE = 0.475                  # keep in sync with gasModel in modules/monitoring.nix
+SLOPE_SWING = 0.112
+SLOPE_MIN_DAY = 169
 BALANCE_POINT = 16.0
 NOT_HEATING = 0.86             # ... and with notHeating there
 KWH_PER_M3 = 10.4
@@ -285,8 +288,11 @@ def main():
         "gas:heating_normal_7d_m3_per_day", "gas:heating_ratio_to_normal_7d",
         "gas:consumption_7d_kwh_per_day")}
 
-    def normal(t_mean):
-        return AT_5C + SLOPE * (5 - min(t_mean, BALANCE_POINT))
+    def normal(t_mean, ts):
+        # day_of_year() in PromQL is UTC, 1-based.
+        day = datetime.datetime.fromtimestamp(ts, datetime.timezone.utc).timetuple().tm_yday
+        slope = SLOPE - SLOPE_SWING * math.cos(2 * math.pi * (day - SLOPE_MIN_DAY) / 365.25)
+        return NOT_HEATING + slope * max(BALANCE_POINT - t_mean, 0)
 
     for idx, slot in enumerate(slots):
         ts = slot * STEP
@@ -311,7 +317,7 @@ def main():
             c24 = None
         if c24 is not None and t24 is not None:
             c24 = max(c24, 0)          # the live rule clamps the same way
-            n24 = normal(t24)
+            n24 = normal(t24, ts)
             series["gas:consumption_24h_m3"].append((ts, c24))
             series["gas:normal_24h_m3"].append((ts, n24))
             series["gas:ratio_to_normal"].append((ts, c24 / n24))
@@ -321,7 +327,7 @@ def main():
         m7 = value_at(slots, meter, idx - WEEK, lookback=0)
         if t7 is not None and m7 is not None:
             c7 = (m - m7) / 7
-            n7 = normal(t7)
+            n7 = normal(t7, ts)
             h7 = max(c7 - NOT_HEATING, 0)
             hn7 = max(n7 - NOT_HEATING, 0)
             series["gas:consumption_7d_m3_per_day"].append((ts, c7))
