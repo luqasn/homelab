@@ -25,12 +25,13 @@ Differences from the live rules, all invisible on a chart:
     value extrapolated from a partial window;
   * the meter is filtered like the live `gas:meter_m3` rule — an upper median
     over the last hour, where the live rule interpolates between the raw samples
-    of that hour — and additionally forced to be non-decreasing. The live rules
-    tolerate a downwards wiggle because every daily difference is clamped
-    individually; here the 7-day figure is one difference over the whole week,
-    so a single wiggle would make it slightly negative. Start the run at least
-    an hour before the first timestamp that has to be correct, so the median
-    window is primed instead of growing from the first sample onwards.
+    of that hour — and implausible samples are dropped instead of being trusted
+    (see `sanitize()`). The result is forced to be non-decreasing, which the
+    live rules get from clamping every daily difference individually; here the
+    7-day figure is one difference over the whole week, so a single downwards
+    wiggle would make it slightly negative. Start the run at least an hour
+    before the first timestamp that has to be correct, so the median window is
+    primed instead of growing from the first sample onwards.
 """
 
 import argparse
@@ -43,6 +44,8 @@ STEP = 300                     # grid resolution, matches the `gas` rule group
 DAY = 86400 // STEP            # slots per day (288)
 WEEK = 7 * DAY                 # slots per week (2016)
 MIN_COVERAGE = 0.9
+MAX_STEP = 5.0                 # m³; the meter moves <0.3 m³ per 5 min when sane
+MAX_DAILY = 60.0               # m³/day; the same ceiling as the live 24 h rule
 
 AT_5C = 7.12                   # see gasModel in modules/monitoring.nix
 SLOPE = 0.585
@@ -88,35 +91,63 @@ def window_mean(slots, values, upto, n):
     return sum(present) / len(present)
 
 
-def sanitize(meter, slots, window=3600 // STEP):
-    """Median-filter the meter and keep it non-decreasing.
+def sanitize(meter, slots, window=3600 // STEP, max_step=MAX_STEP):
+    """Median-filter the meter, drop garbage samples, keep the total monotone.
 
-    The raw series glitches now and then (114.4 m³ instead of ~77 030 for ten
-    minutes on 2026-12-08), which a 24 h difference turns into ±77 000 m³. The
-    live rule takes the median of the raw samples in the last hour for the same
-    reason, and so does this (over the 12 grid samples of that hour); the
-    window is bounded in time, not in samples, so a gap cannot drag pre-gap
-    readings across it. It also enforces monotonicity, which a cumulative meter
-    has by definition.
+    The raw series glitches more often than the 1 h median can absorb: for
+    ~45 min on 2026-10-21 it reported 77 747 m³ instead of ~76 679, and on
+    2026-12-08 it said 114.4 instead of ~77 030. Half an hour of garbage is
+    already the majority of an hour window, so the median (live or here) can
+    only follow it.
+
+    What must never happen is that a glitch becomes permanent, so a sample that
+    is more than `max_step` away from the median of the readings accepted so
+    far is rejected and replaced by that median. A real 5-minute step is below
+    0.3 m³ and a whole day is 3-15 m³, so 5 m³ cannot be a step, while a
+    sustained glitch is never accepted and cannot drag the reference along. A
+    rejected step is reported on stderr, and so is a forced increase, so a run
+    says what it did.
 
     Slots without a sample stay missing: a gap means "unknown", and filling it
     forward would publish a steadily shrinking 24 h consumption for the length
     of the outage and then a doubled jump when the meter reports again, where
     the unfilled series skips the slots and gets the day exactly right.
+
+    The window is bounded in time, not in samples, so a gap cannot drag
+    pre-gap readings across it.
     """
     out, recent = {}, []
+    rejected, held = [], []
     for slot in slots:
         cutoff = slot - window + 1
         recent = [(s, v) for (s, v) in recent if s >= cutoff]
-        if slot in meter:
-            recent.append((slot, meter[slot]))
-            out[slot] = sorted(v for (_, v) in recent)[len(recent) // 2]
+        if slot not in meter:
+            continue
+        value = meter[slot]
+        if recent:
+            median = sorted(v for (_, v) in recent)[len(recent) // 2]
+            if abs(value - median) > max_step:
+                rejected.append((slot, value, median))
+                value = median
+        recent.append((slot, value))
+        out[slot] = sorted(v for (_, v) in recent)[len(recent) // 2]
+
     prev = None
     for slot in slots:
-        if slot in out:
-            if prev is not None and out[slot] < prev:
-                out[slot] = prev
-            prev = out[slot]
+        if slot not in out:
+            continue
+        if prev is not None and out[slot] < prev:
+            held.append((slot, out[slot], prev))
+            out[slot] = prev
+        prev = out[slot]
+
+    for slot, value, median in rejected:
+        print(f"rejected {value:.1f} m³ at {slot * STEP} "
+              f"(median {median:.1f}, off by {value - median:.1f})", file=sys.stderr)
+    for slot, value, prev in held:
+        print(f"held {prev:.1f} m³ over {value:.1f} at {slot * STEP}", file=sys.stderr)
+    print(f"sanitize: {len(out)} samples, {len(rejected)} rejected, "
+          f"{len(held)} held", file=sys.stderr)
     return out
 
 
@@ -173,8 +204,15 @@ def main():
         if t24 is not None:
             series["gas:outdoor_temperature_24h_celsius"].append((ts, t24))
         m24 = value_at(slots, meter, idx - DAY, lookback=0)
-        if m24 is not None and t24 is not None:
-            c24 = max(m - m24, 0)      # the live rule clamps the same way
+        c24 = None if m24 is None else m - m24
+        # The live rule drops a 24 h difference this large (`and on()
+        # delta(...) < 60`), so a leftover glitch cannot poison the week either.
+        if c24 is not None and c24 > MAX_DAILY:
+            print(f"skipping an implausible 24 h difference of {c24:.1f} m³ "
+                  f"at {ts}", file=sys.stderr)
+            c24 = None
+        if c24 is not None and t24 is not None:
+            c24 = max(c24, 0)          # the live rule clamps the same way
             n24 = normal(t24)
             series["gas:consumption_24h_m3"].append((ts, c24))
             series["gas:normal_24h_m3"].append((ts, n24))
