@@ -61,6 +61,7 @@ let
     mkdir -p $out
     cp ${../scripts/backfill-gas-rules.sh} $out/backfill-gas-rules.sh
     cp ${../scripts/gas-backfill.py} $out/gas-backfill.py
+    cp ${../scripts/ha-export-to-openmetrics.py} $out/ha-export-to-openmetrics.py
     chmod +x $out/backfill-gas-rules.sh
   '';
 
@@ -1016,6 +1017,20 @@ in
     #   sudo systemctl start prometheus-backfill-gas
     #   sudo systemctl start prometheus-backfill-gas-reset
     #   journalctl -u prometheus-backfill-gas[-reset] -f
+    #
+    # History from before Prometheus scraped the meter (2026-09-20) comes from
+    # a Home Assistant export dropped on the host — no nix edit needed:
+    #
+    #   install -D gas-export.csv /var/lib/prometheus2/gas-backfill/export.csv
+    #   sudo systemctl start prometheus-backfill-gas-reset
+    #
+    # The unit converts it (scripts/ha-export-to-openmetrics.py), takes the
+    # temperature for that era from the Open-Meteo archive for Hamburg, joins
+    # the two eras into one continuous series (the export is shifted onto
+    # Prometheus' first reading, and a gap of more than 100 m3 is reported as a
+    # suspect export), and then runs the same verified filter over the whole
+    # range. HA_START defaults to 2024-04-01; override it in the unit's
+    # environment if the export starts earlier.
     #
     # Note the deliberate absence of Requires/PartOf: the script stops
     # prometheus.service itself, and a dependency would make systemd tear this

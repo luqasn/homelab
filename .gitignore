@@ -1,2 +1,4 @@
 .idea
 .direnv
+__pycache__/
+.pi-web/
