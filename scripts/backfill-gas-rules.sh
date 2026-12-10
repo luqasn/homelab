@@ -47,7 +47,10 @@ PROM_START=${PROM_START:-2026-09-20T11:24:00Z}
 # first day it covers, the temperature before PROM_START comes from the
 # Open-Meteo archive for OPEN_METEO (the local station minus that grid differs
 # by TEMP_OFFSET K, measured over 81 days: +0.22 K, sd 0.51 K).
-HA_START=${HA_START:-2024-04-01T00:00:00Z}
+# sensor.gasmeter_value is trusted from 2025-03-01; the 2024-04..2025-02 stretch
+# of the available export was withdrawn by the operator (2026-12-10). Earlier
+# time stays a gap instead of being invented.
+HA_START=${HA_START:-2025-03-01T00:00:00Z}
 OPEN_METEO=${OPEN_METEO:-53.551,9.994}
 TEMP_OFFSET=${TEMP_OFFSET:-0.22}
 GAS_EXPORT=${GAS_EXPORT:-}
