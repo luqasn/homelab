@@ -38,8 +38,28 @@ PROM_URL=${PROM_URL:-http://127.0.0.1:9001}
 DATA_DIR=${DATA_DIR:-/var/lib/prometheus2/data}
 # First day the gas meter was scraped into Prometheus. Earlier days have no
 # meter data, so there is nothing to backfill.
-START=${START:-2026-09-20T00:00:00Z}
+PROM_START=${PROM_START:-2026-09-20T11:24:00Z}
+# Reconstruct the history before Prometheus from a Home Assistant export, e.g.
+#
+#   install -D export.csv /var/lib/prometheus2/gas-backfill/export.csv
+#
+# and the run below picks it up (or point GAS_EXPORT at it). HA_START is the
+# first day it covers, the temperature before PROM_START comes from the
+# Open-Meteo archive for OPEN_METEO (the local station minus that grid differs
+# by TEMP_OFFSET K, measured over 81 days: +0.22 K, sd 0.51 K).
+HA_START=${HA_START:-2024-04-01T00:00:00Z}
+OPEN_METEO=${OPEN_METEO:-53.551,9.994}
+TEMP_OFFSET=${TEMP_OFFSET:-0.22}
+GAS_EXPORT=${GAS_EXPORT:-}
+if [ -z "$GAS_EXPORT" ]; then
+  for candidate in "$(dirname "$DATA_DIR")/gas-backfill"/export.*; do
+    [ -f "$candidate" ] && GAS_EXPORT=$candidate && break
+  done
+fi
+
+START=${START:-${GAS_EXPORT:+$HA_START}}
 # Stop 3h short of now: that window is covered by the live rules.
+START=${START:-2026-09-20T00:00:00Z}
 END=${END:-$(date -u -d '-3 hours' +%Y-%m-%dT%H:%M:%SZ)}
 # Set FORCE=1 only when the gas:* samples in the window have been deleted (or
 # tombstoned through /api/v1/admin/tsdb/delete_series) and this run is the
@@ -127,13 +147,29 @@ cleanup() {
 trap cleanup EXIT
 
 echo "computing gas:* from $START to $END"
-python3 "$here/gas-backfill.py" \
-  --url "$PROM_URL" \
-  --start "$(date -u -d "$START" +%s)" \
-  --end "$(date -u -d "$END" +%s)" > "$work/gas.om"
+if [ -n "$GAS_EXPORT" ]; then
+  echo "reconstructing $HA_START..$PROM_START from $GAS_EXPORT"
+  raw="$work/raw.om"
+  python3 "$here/ha-export-to-openmetrics.py" \
+    --meter "$GAS_EXPORT" \
+    --open-meteo "$OPEN_METEO,$HA_START" --temp-offset "$TEMP_OFFSET" \
+    --prometheus "$PROM_URL" --prometheus-from "$(date -u -d "$PROM_START" +%s)" \
+    --out "$raw"
+  python3 "$here/gas-backfill.py" \
+    --meter-om "$raw" --temp-om "$raw" \
+    --start "$(date -u -d "$START" +%s)" \
+    --end "$(date -u -d "$END" +%s)" > "$work/gas.om"
+else
+  python3 "$here/gas-backfill.py" \
+    --url "$PROM_URL" \
+    --start "$(date -u -d "$START" +%s)" \
+    --end "$(date -u -d "$END" +%s)" > "$work/gas.om"
+fi
 
 echo "importing $(( $(wc -l < "$work/gas.om") )) samples as TSDB blocks"
-promtool tsdb create-blocks-from openmetrics "$work/gas.om" "$work/blocks" >/dev/null
+# 24 h blocks: two and a half years at the default 2 h would be ~11 000 dirs.
+promtool tsdb create-blocks-from openmetrics --max-block-duration=24h \
+  "$work/gas.om" "$work/blocks" >/dev/null
 
 mapfile -t blocks < <(find "$work/blocks" -mindepth 1 -maxdepth 1 -type d | sort)
 [ "${#blocks[@]}" -gt 0 ] || {
