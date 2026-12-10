@@ -216,26 +216,52 @@ def integrate_rate(points):
     return total
 
 
-def to_grid(points, max_hold, label):
-    """Hold the last reading onto the 5-minute grid, dropping long holds."""
+def to_grid(points, max_hold, label, interpolate=True):
+    """Place readings on the 5-minute grid.
+
+    A cumulative meter that reports official readouts freezes between them and
+    then jumps by several days of consumption at once (2026-11-26..12-03: eight
+    flat days, then +82.4 m³). A step would book that as one absurd day, and
+    holding or dropping it would lose the consumption altogether. So consecutive
+    readings are joined by a straight line: the total is exactly preserved and
+    the lump is spread over the interval it covers, which is the best available
+    guess at the shape. `--hold` switches back to holding the last value, and
+    stops at `max_hold` so an outage stays a gap.
+
+    Interpolated time is reported, so the log says how much of the series is
+    estimated rather than measured.
+    """
     if not points:
         return {}
     points.sort()
-    grid, held, previous = {}, None, None
+    grid = {}
     first = points[0][0] // STEP * STEP
     last = points[-1][0] // STEP * STEP
-    index = 0
-    slot = first
-    while slot <= last:
-        while index < len(points) and points[index][0] <= slot:
-            held, previous = points[index][1], points[index][0]
-            index += 1
-        if held is not None and slot - previous <= max_hold:
-            grid[slot] = held
-        slot += STEP
+    filled = 0
+    previous = None
+    for stamp, value in points:
+        if previous is None:
+            grid[stamp // STEP * STEP] = value
+            previous = (stamp, value)
+            continue
+        t0, v0 = previous
+        span = stamp - t0
+        if interpolate:
+            if span > 0:
+                slots = range(t0 // STEP * STEP + STEP, stamp // STEP * STEP + 1, STEP)
+                for slot in slots:
+                    grid[slot] = v0 + (value - v0) * (slot - t0) / span
+                filled += 1
+        elif span <= max_hold:
+            for slot in range(t0 // STEP * STEP, stamp // STEP * STEP + 1, STEP):
+                grid[slot] = v0
+        grid[stamp // STEP * STEP] = value
+        previous = (stamp, value)
     print(f"  {label}: {len(points)} readings → {len(grid)} grid slots "
-          f"({(grid and min(grid)) or 0}..{(grid and max(grid)) or 0}), "
-          f"gaps kept where a reading was held longer than {max_hold // 60} min",
+          f"({datetime.datetime.fromtimestamp(min(grid), datetime.UTC):%Y-%m-%d}"
+          f"..{datetime.datetime.fromtimestamp(max(grid), datetime.UTC):%Y-%m-%d}), "
+          f"{'interpolated between readings' if interpolate else 'last value held'}"
+          f"{'' if interpolate else f' (max {max_hold // 60} min, longer holds stay gaps)'}",
           file=sys.stderr)
     return grid
 
@@ -287,22 +313,30 @@ def join(points, extra):
 def align(points, reference):
     """Shift a cumulative export so it meets Prometheus continuity.
 
-    Two sources for the same meter differ by a constant offset (different
-    starting point), which is harmless for differences but breaks the seam if
-    it is left in: the first 24 h after the join would show a jump of the whole
-    offset. Shift by the gap between the export's last value and Prometheus'
-    first one, and say so.
+    Two sources for the same meter can disagree by a constant offset (different
+    starting point, or an export that begins before the meter was installed),
+    which is harmless for differences but breaks the seam if it is left in: the
+    first 24 h after the join would show a jump of the whole offset. The
+    comparison is made at the join timestamp — the export may well continue past
+    it, and then its own late readings are not what has to line up.
     """
     if not points or not reference:
         return points
-    gap = reference[0][1] - points[-1][1]
-    print(f"  joining at {datetime.datetime.fromtimestamp(reference[0][0], datetime.UTC):%Y-%m-%d %H:%M}: "
-          f"export ends at {points[-1][1]:.3f}, Prometheus starts at {reference[0][1]:.3f} "
-          f"(gap {gap:+.3f})", file=sys.stderr)
+    join_ts = reference[0][0]
+    at_join = [v for t, v in points if t <= join_ts]
+    if not at_join:
+        print(f"  WARNING: the export ends before the Prometheus era starts "
+              f"({datetime.datetime.fromtimestamp(points[-1][0], datetime.UTC):%Y-%m-%d}); "
+              f"not shifting it", file=sys.stderr)
+        return points
+    gap = reference[0][1] - at_join[-1]
+    print(f"  joining at {datetime.datetime.fromtimestamp(join_ts, datetime.UTC):%Y-%m-%d %H:%M}: "
+          f"export {at_join[-1]:.3f}, Prometheus {reference[0][1]:.3f} (gap {gap:+.3f})",
+          file=sys.stderr)
     if abs(gap) > 100:
         print("  WARNING: that gap is far too large for the same meter; check that the export "
-              "is sensor.gasmeter_raw and not a different device or unit. Continuing with the "
-              "shift, so a wrong export will look plausible and be wrong.", file=sys.stderr)
+              "is the cumulative reading and not a different device or unit. Continuing with "
+              "the shift, so a wrong export will look plausible and be wrong.", file=sys.stderr)
     return [(t, v + gap) for t, v in points]
 
 
@@ -339,7 +373,9 @@ def main():
     parser.add_argument("--prometheus-to", type=int, metavar="EPOCH", default=None,
                         help="last timestamp to take from Prometheus (default: now)")
     parser.add_argument("--max-hold", type=int, default=7200,
-                        help="seconds a reading may be held before it counts as a gap")
+                        help="with --hold: seconds a reading may be held before it counts as a gap")
+    parser.add_argument("--hold", action="store_true",
+                        help="hold the last reading instead of interpolating between readings")
     parser.add_argument("--out", required=True, help="OpenMetrics file to write")
     args = parser.parse_args()
 
@@ -401,10 +437,10 @@ def main():
     with open(args.out, "w") as out:
         if meter_points:
             emit(out, GAS_METRIC, args.meter_entity,
-                 to_grid(meter_points, args.max_hold, "meter grid"))
+                 to_grid(meter_points, args.max_hold, "meter grid", not args.hold))
         if temp_points:
             emit(out, TEMP_METRIC, args.temp_entity,
-                 to_grid(temp_points, args.max_hold, "temp grid"))
+                 to_grid(temp_points, args.max_hold, "temp grid", not args.hold))
         out.write("# EOF\n")
 
 
