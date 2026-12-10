@@ -349,7 +349,7 @@
       "id": 5,
       "type": "timeseries",
       "title": "Split: space heating vs. hot water + cooking",
-      "description": "Everything above the 0.69 m\u00b3/day floor is heating. The floor is normal(16 \u00b0C), i.e. the summer level.",
+      "description": "Everything above the 0.86 m\u00b3/day floor is heating. The floor is normal(16 \u00b0C), i.e. the summer level.",
       "gridPos": {
         "h": 9,
         "w": 12,
@@ -795,7 +795,7 @@
       },
       "options": {
         "mode": "markdown",
-        "content": "## The normal line\n\n```\nnormal(T) = 7.12 + 0.585 \u00b7 (5 \u2212 min(T, 16))   [m\u00b3/day]\n```\n\n**7.12 m\u00b3/day at a 5 \u00b0C daily mean, +0.585 m\u00b3/day per K colder, flat above 16 \u00b0C.**\nThe flat part (0.69 m\u00b3/day) is the hot-water + cooking floor: it is what remains in summer.\n\n| | |\n|---|---|\n| fit data | 51 complete days, 18 Oct \u2013 7 Dec 2026 |\n| inputs | `delta(sensor.gasmeter_raw [24h])` vs. local weather station 24 h mean |\n| fit quality | R\u00b2 0.89, residual \u03c3 0.9 m\u00b3/day |\n| 90 % bootstrap CI | 7.12 \u2192 6.95\u20137.30, slope \u2192 0.54\u20130.63 |\n| caveat | the balance point (16 \u00b0C) is not identifiable from 0\u201313 \u00b0C data and is pinned to the conventional value |\n\nSeries come from the `gas` recording-rule group in Prometheus; `GasConsumptionAboveNormal`\nwarns when the 7-day heating ratio stays above 1.3, `GasInputStale` when the meter or the\nweather station stops reporting for 3 h.\n\nRe-fit the two constants in `modules/monitoring.nix` (`gasModel`) once a full heating\nseason has been recorded."
+        "content": "## The normal line\n\n```\nnormal(T) = 7.29 + 0.585 \u00b7 (5 \u2212 min(T, 16))   [m\u00b3/day]\n```\n\n**7.29 m\u00b3/day at a 5 \u00b0C daily mean, +0.585 m\u00b3/day per K colder, flat above 16 \u00b0C.**\nThe flat part (0.86 m\u00b3/day) is the hot-water + cooking floor: it is what remains in summer.\n\n| | |\n|---|---|\n| fit data | 649 complete days, 1 Mar 2025 \u2013 10 Dec 2026 |\n| inputs | cumulative meter reading; Open-Meteo Hamburg before 2026-09-20, local station after |\n| fit quality | residual \u03c3 0.88 m\u00b3/day; median |ratio \u2212 1| 12.2 % |\n| what changed | the slope held (free fit 0.567); the floor was wrong (0.69 \u2192 0.86 observed summer level) |\n| caveat | balance point not identifiable and pinned at 16 \u00b0C; below \u22125 \u00b0C the line over-predicts by ~1.7 m\u00b3/day |\n\nSeries come from the `gas` recording-rule group in Prometheus; `GasConsumptionAboveNormal`\nwarns when the 7-day heating ratio stays above 1.3, `GasInputStale` when the meter or the\nweather station stops reporting for 3 h.\n\nThe constants live in `modules/monitoring.nix` (`gasModel`); `scripts/gas-backfill.py` repeats\nthem, so change both together."
       }
     }
   ]

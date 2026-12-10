@@ -39,22 +39,28 @@ let
   # separate weather-driven heating gas from everything else (tap/shower water,
   # cooking, waste).
   #
-  # The line is fitted through the 5 °C point from the meter total and the
-  # local weather station:
+  #   normal(T) = 7.29 + 0.585 · (5 − min(T, 16))   [m³/day]
   #
-  #   normal(T) = 7.12 + 0.585 · (5 − min(T, 16))   [m³/day]
+  # Fit data: 649 complete days (1 Mar 2025 – 10 Dec 2026) of the cumulative
+  # meter, against Open-Meteo Hamburg before 2026-09-20 and the local station
+  # after it (the grid runs +0.22 K warmer than the station; that offset is
+  # applied). Everything before 2025-03-01 in the available export was withdrawn
+  # as unreliable, so this is one winter plus two shoulders.
   #
-  # Fit data: 51 complete days (18 Oct – 7 Dec 2026) of
-  # delta(homeassistant_sensor_gas_mu0xb3{entity="sensor.gasmeter_raw"}[1d])
-  # against avg_over_time(temperature[1d]), R² = 0.89, residual sigma 0.9 m³/d.
-  # 90 % bootstrap CIs: at5C 6.95–7.30, slope 0.54–0.63.
+  # Measured daily means by temperature bin (m³/day): ≤ −2 °C 11.3, 0 °C 10.1,
+  # 2 °C 8.7, 4 °C 7.8, 6 °C 6.3, 8 °C 4.9, 10 °C 3.8, 12 °C 3.1, 14 °C 1.6,
+  # ≥ 17 °C 0.9. The slope is well determined (0.585) and the free fit returns
+  # 0.567; what the data did correct is the floor — the summer level is 0.86,
+  # not 0.69, and since most days are mild that was the whole error. Setting
+  # `notHeating` to it (and `at5C` to 7.29 so the line stays continuous at the
+  # balance point) takes the median |ratio − 1| over the 649 days from 17.6 %
+  # to 12.2 %, with the residual spread unchanged (σ 0.88 m³/day).
   #
-  # The slope is stable, the balance point is not identifiable from ~5 months
-  # of 0–13 °C data (any Tb in 10–16 °C fits equally well and just trades off
-  # against `at5C`), so it is pinned at the conventional 16 °C. Above it the
-  # line is flat at `notHeating`, which is exactly the summer floor. Below 5 °C
-  # the same line extrapolates; re-fit both constants once a full heating
-  # season has been scraped.
+  # The balance point is not identifiable (any Tb in 10–16 °C fits about equally
+  # well and trades off against `at5C`), so it stays at the conventional 16 °C.
+  # The line over-predicts the few days below −5 °C by ~1.7 m³/day (the real
+  # curve flattens out there, 11.3 m³/day); capping it changed the ratio error
+  # by 0.1 points, so it is not worth the extra rule surface.
   # Backfill helper for the gas:* rules. The server has no repo checkout, so the
   # backfill script is shipped in the closure.
   gasBackfill = pkgs.runCommand "gas-backfill" { } ''
@@ -66,11 +72,12 @@ let
   '';
 
   gasModel = {
-    at5C = "7.12";
+    at5C = "7.29";
     slope = "0.585";
     balancePointC = "16";
-    # normal(16 °C) — DHW + cooking, i.e. what is left in summer
-    notHeating = "0.69";
+    # normal(16 °C) = the observed summer floor (DHW + cooking). Keep
+    # at5C − slope·11 equal to this or the line jumps at the balance point.
+    notHeating = "0.86";
     # A real day is 3-15 m³; anything above this is a glitched reading.
     maxDailyM3 = "60";
   };
@@ -810,11 +817,11 @@ in
                   annotations = {
                     summary = "Gas heating is {{ $value | humanizePercentage }} of the weather-normalised expectation";
                     description = ''
-                      The 7-day mean heating gas use (consumption minus the 0.69 m³/day
+                      The 7-day mean heating gas use (consumption minus the 0.86 m³/day
                       hot-water floor) is above the normal line
-                      7.12 + 0.585 · (5 − min(T, 16)) m³/day for the current outdoor
+                      7.29 + 0.585 · (5 − min(T, 16)) m³/day for the current outdoor
                       temperature. Check the thermostat setpoint, open windows, and the
-                      boiler. The line was fitted on Oct–Dec 2026 data (R² 0.89).
+                      boiler. The line was fitted on 649 days (Mar 2025 – Dec 2026).
                     '';
                   };
                 }

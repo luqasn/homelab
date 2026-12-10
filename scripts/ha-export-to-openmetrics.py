@@ -97,15 +97,21 @@ def read_history_csv(path):
 
 
 def read_statistics(path):
-    """Long-term statistics, JSON or CSV → [(epoch, cumulative total)]."""
+    """Long-term statistics, JSON/CSV/pipe-separated → [(epoch, total)].
+
+    Accepts what `sqlite3` actually prints, which is not always a pretty CSV:
+    no header, `|` as the separator, and whatever extra columns the query
+    selected. With a header the columns are used by name (`start`/`start_ts`,
+    `sum`); without one the first parseable timestamp and the last numeric
+    field of each row are used.
+    """
     if path.endswith(".json"):
         raw = json.load(open(path))
         if isinstance(raw, dict) and "hourly" in raw:
             raise SystemExit(f"{path}: that is an Open-Meteo file, pass it to --temp")
-        # websocket payload: {statistic_id: [rows]} or a bare list of rows
         rows = None
         if isinstance(raw, dict):
-            for key, value in raw.items():
+            for value in raw.values():
                 if isinstance(value, list):
                     rows = value
                     break
@@ -113,15 +119,43 @@ def read_statistics(path):
             rows = raw
         if rows is None:
             raise SystemExit(f"{path}: no statistics rows found")
-        entries = [(epoch(r["start"]), number(r.get("sum"))) for r in rows]
+        points = [(epoch(r["start"]), number(r.get("sum"))) for r in rows]
+        entries = [(t, v) for t, v in points if v is not None]
     else:
-        with open(path, newline="") as handle:
-            entries = [(epoch(r["start"]), number(r.get("sum"))) for r in csv.DictReader(handle)]
-    points = [(t, v) for t, v in entries if v is not None]
+        with open(path) as handle:
+            lines = [line.rstrip("\n") for line in handle if line.strip()]
+        if not lines:
+            raise SystemExit(f"{path}: empty")
+        delimiter = max(",|\t;", key=lines[0].count)
+        rows = [[field.strip().strip('"') for field in line.split(delimiter)] for line in lines]
+        names = [field.lower() for field in rows[0]]
 
-    # `sum` is already the cumulative total for a total_increasing sensor (the
-    # common case). Some exports only carry `change` per period; a running sum
-    # of those is the same total up to the (irrelevant) offset.
+        def stamp_of(fields):
+            for field in fields:
+                try:
+                    return epoch(field)
+                except (ValueError, TypeError):
+                    continue
+            return None
+
+        if "sum" in names:
+            time_index = next((names.index(n) for n in ("start", "start_ts", "time") if n in names), 0)
+            entries = [(stamp_of([row[time_index]]), number(row[names.index("sum")]))
+                       for row in rows[1:]]
+        else:
+            if stamp_of(rows[0]) is not None:      # no header after all
+                body = rows
+            else:
+                body = rows[1:]
+            entries = []
+            for row in body:
+                stamp = stamp_of(row)
+                values = [number(field) for field in row]
+                numbers = [v for v in values if v is not None]
+                entries.append((stamp, numbers[-1] if numbers else None))
+        entries = [(t, v) for t, v in entries if t is not None and v is not None]
+
+    points = entries
     if len(points) > 1 and not any(b[1] > a[1] for a, b in zip(points, points[1:])):
         print(f"  {path}: statistics look like per-period changes, summing them",
               file=sys.stderr)
@@ -182,26 +216,52 @@ def integrate_rate(points):
     return total
 
 
-def to_grid(points, max_hold, label):
-    """Hold the last reading onto the 5-minute grid, dropping long holds."""
+def to_grid(points, max_hold, label, interpolate=True):
+    """Place readings on the 5-minute grid.
+
+    A cumulative meter that reports official readouts freezes between them and
+    then jumps by several days of consumption at once (2026-11-26..12-03: eight
+    flat days, then +82.4 m³). A step would book that as one absurd day, and
+    holding or dropping it would lose the consumption altogether. So consecutive
+    readings are joined by a straight line: the total is exactly preserved and
+    the lump is spread over the interval it covers, which is the best available
+    guess at the shape. `--hold` switches back to holding the last value, and
+    stops at `max_hold` so an outage stays a gap.
+
+    Interpolated time is reported, so the log says how much of the series is
+    estimated rather than measured.
+    """
     if not points:
         return {}
     points.sort()
-    grid, held, previous = {}, None, None
+    grid = {}
     first = points[0][0] // STEP * STEP
     last = points[-1][0] // STEP * STEP
-    index = 0
-    slot = first
-    while slot <= last:
-        while index < len(points) and points[index][0] <= slot:
-            held, previous = points[index][1], points[index][0]
-            index += 1
-        if held is not None and slot - previous <= max_hold:
-            grid[slot] = held
-        slot += STEP
+    filled = 0
+    previous = None
+    for stamp, value in points:
+        if previous is None:
+            grid[stamp // STEP * STEP] = value
+            previous = (stamp, value)
+            continue
+        t0, v0 = previous
+        span = stamp - t0
+        if interpolate:
+            if span > 0:
+                slots = range(t0 // STEP * STEP + STEP, stamp // STEP * STEP + 1, STEP)
+                for slot in slots:
+                    grid[slot] = v0 + (value - v0) * (slot - t0) / span
+                filled += 1
+        elif span <= max_hold:
+            for slot in range(t0 // STEP * STEP, stamp // STEP * STEP + 1, STEP):
+                grid[slot] = v0
+        grid[stamp // STEP * STEP] = value
+        previous = (stamp, value)
     print(f"  {label}: {len(points)} readings → {len(grid)} grid slots "
-          f"({(grid and min(grid)) or 0}..{(grid and max(grid)) or 0}), "
-          f"gaps kept where a reading was held longer than {max_hold // 60} min",
+          f"({datetime.datetime.fromtimestamp(min(grid), datetime.UTC):%Y-%m-%d}"
+          f"..{datetime.datetime.fromtimestamp(max(grid), datetime.UTC):%Y-%m-%d}), "
+          f"{'interpolated between readings' if interpolate else 'last value held'}"
+          f"{'' if interpolate else f' (max {max_hold // 60} min, longer holds stay gaps)'}",
           file=sys.stderr)
     return grid
 
@@ -253,22 +313,30 @@ def join(points, extra):
 def align(points, reference):
     """Shift a cumulative export so it meets Prometheus continuity.
 
-    Two sources for the same meter differ by a constant offset (different
-    starting point), which is harmless for differences but breaks the seam if
-    it is left in: the first 24 h after the join would show a jump of the whole
-    offset. Shift by the gap between the export's last value and Prometheus'
-    first one, and say so.
+    Two sources for the same meter can disagree by a constant offset (different
+    starting point, or an export that begins before the meter was installed),
+    which is harmless for differences but breaks the seam if it is left in: the
+    first 24 h after the join would show a jump of the whole offset. The
+    comparison is made at the join timestamp — the export may well continue past
+    it, and then its own late readings are not what has to line up.
     """
     if not points or not reference:
         return points
-    gap = reference[0][1] - points[-1][1]
-    print(f"  joining at {datetime.datetime.fromtimestamp(reference[0][0], datetime.UTC):%Y-%m-%d %H:%M}: "
-          f"export ends at {points[-1][1]:.3f}, Prometheus starts at {reference[0][1]:.3f} "
-          f"(gap {gap:+.3f})", file=sys.stderr)
+    join_ts = reference[0][0]
+    at_join = [v for t, v in points if t <= join_ts]
+    if not at_join:
+        print(f"  WARNING: the export ends before the Prometheus era starts "
+              f"({datetime.datetime.fromtimestamp(points[-1][0], datetime.UTC):%Y-%m-%d}); "
+              f"not shifting it", file=sys.stderr)
+        return points
+    gap = reference[0][1] - at_join[-1]
+    print(f"  joining at {datetime.datetime.fromtimestamp(join_ts, datetime.UTC):%Y-%m-%d %H:%M}: "
+          f"export {at_join[-1]:.3f}, Prometheus {reference[0][1]:.3f} (gap {gap:+.3f})",
+          file=sys.stderr)
     if abs(gap) > 100:
         print("  WARNING: that gap is far too large for the same meter; check that the export "
-              "is sensor.gasmeter_raw and not a different device or unit. Continuing with the "
-              "shift, so a wrong export will look plausible and be wrong.", file=sys.stderr)
+              "is the cumulative reading and not a different device or unit. Continuing with "
+              "the shift, so a wrong export will look plausible and be wrong.", file=sys.stderr)
     return [(t, v + gap) for t, v in points]
 
 
@@ -305,7 +373,9 @@ def main():
     parser.add_argument("--prometheus-to", type=int, metavar="EPOCH", default=None,
                         help="last timestamp to take from Prometheus (default: now)")
     parser.add_argument("--max-hold", type=int, default=7200,
-                        help="seconds a reading may be held before it counts as a gap")
+                        help="with --hold: seconds a reading may be held before it counts as a gap")
+    parser.add_argument("--hold", action="store_true",
+                        help="hold the last reading instead of interpolating between readings")
     parser.add_argument("--out", required=True, help="OpenMetrics file to write")
     args = parser.parse_args()
 
@@ -367,10 +437,10 @@ def main():
     with open(args.out, "w") as out:
         if meter_points:
             emit(out, GAS_METRIC, args.meter_entity,
-                 to_grid(meter_points, args.max_hold, "meter grid"))
+                 to_grid(meter_points, args.max_hold, "meter grid", not args.hold))
         if temp_points:
             emit(out, TEMP_METRIC, args.temp_entity,
-                 to_grid(temp_points, args.max_hold, "temp grid"))
+                 to_grid(temp_points, args.max_hold, "temp grid", not args.hold))
         out.write("# EOF\n")
 
 

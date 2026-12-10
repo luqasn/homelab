@@ -48,10 +48,10 @@ MAX_STEP = 30.0               # m³; a whole cold day is ~25, a glitch is >1000
 REBASE_AFTER = 7200           # s a new level must persist before it is believed
 MAX_DAILY = 60.0               # m³/day; the same ceiling as the live 24 h rule
 
-AT_5C = 7.12                   # see gasModel in modules/monitoring.nix
+AT_5C = 7.29                   # keep in sync with gasModel in modules/monitoring.nix
 SLOPE = 0.585
 BALANCE_POINT = 16.0
-NOT_HEATING = 0.69
+NOT_HEATING = 0.86             # ... and with notHeating there
 KWH_PER_M3 = 10.4
 
 METER = 'max(homeassistant_sensor_gas_mu0xb3{entity="sensor.gasmeter_raw"})'
