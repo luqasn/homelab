@@ -264,6 +264,15 @@ in
         The default is deliberately a curated list instead of "everything":
         user sessions, getty, mounts, scopes and per-container docker noise are
         the bulk of the journal and none of them say why a service is broken.
+
+        This list is also the *access* boundary, by decision: Loki OSS has no
+        per-stream authorization and Grafana OSS has no per-datasource
+        permissions (those are Enterprise), so every Grafana account and every
+        service-account token that can query the Loki datasource can read
+        everything shipped here. Treat each unit added below as visible to any
+        Grafana user, and keep logs that must stay private out of Loki
+        (read them with `journalctl` over SSH instead) rather than expecting a
+        permission to filter them.
       '';
     };
 
