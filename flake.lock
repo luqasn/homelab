@@ -331,11 +331,11 @@
         ]
       },
       "locked": {
-        "lastModified": 1787578205,
-        "narHash": "sha256-lACQjfZXTffq+V92ktoomxrNG5LBcDO1elKKowmmbUA=",
+        "lastModified": 1796567483,
+        "narHash": "sha256-zqz/2Dspj18m/LG0DoSJGMe4l3L/1gjFVMmARCTn0aI=",
         "owner": "boinkor-net",
         "repo": "hoopsnake",
-        "rev": "106a95e01352db2143f355fba1a328c887e0c807",
+        "rev": "58bcf4fd1c8b1893912324eb6afa0d947b438fa3",
         "type": "github"
       },
       "original": {
