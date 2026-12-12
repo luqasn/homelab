@@ -515,6 +515,16 @@ in
                   annotations.summary = "ZFS dataset {{ $labels.dataset }} is stale";
                 }
                 {
+                  # pdf/zfs_exporter has no `zfs_pool_capacity_ratio`; the two
+                  # capacity alerts below used to query it anyway, so neither
+                  # the 85% warning nor the 95% critical could ever fire (the
+                  # pool `small` has been above 85% for a while). Derive it from
+                  # the metrics the exporter does serve, once, instead of
+                  # inlining the division into both thresholds.
+                  record = "zfs:pool_capacity_ratio";
+                  expr = ''1 - (zfs_pool_free_bytes / zfs_pool_size_bytes)'';
+                }
+                {
                   # pdf/zfs_exporter exposes the pool health as a numeric code
                   # (0=ONLINE, 1=DEGRADED, 2=FAULTED, 3=OFFLINE, 4=UNAVAIL,
                   # 5=REMOVED, 6=SUSPENDED), so anything non-zero is bad. A
@@ -533,17 +543,17 @@ in
                   # 85% warning while this 95% critical is firing for the same
                   # pool.
                   alert = "ZfsPoolCapacityHigh";
-                  expr = ''zfs_pool_capacity_ratio * 100 > 85'';
+                  expr = ''zfs:pool_capacity_ratio * 100 > 85'';
                   for = "15m";
                   labels.severity = "warning";
-                  annotations.summary = "ZFS pool {{ $labels.pool }} is {{ $value | humanize }}% full";
+                  annotations.summary = "ZFS pool {{ $labels.pool }} on {{ $labels.instance }} is {{ $value | humanize }}% full";
                 }
                 {
                   alert = "ZfsPoolCapacityHigh";
-                  expr = ''zfs_pool_capacity_ratio * 100 > 95'';
+                  expr = ''zfs:pool_capacity_ratio * 100 > 95'';
                   for = "5m";
                   labels.severity = "critical";
-                  annotations.summary = "ZFS pool {{ $labels.pool }} is {{ $value | humanize }}% full";
+                  annotations.summary = "ZFS pool {{ $labels.pool }} on {{ $labels.instance }} is {{ $value | humanize }}% full";
                 }
                 {
                   alert = "ZfsPoolReadonly";
@@ -551,6 +561,20 @@ in
                   for = "5m";
                   labels.severity = "critical";
                   annotations.summary = "ZFS pool {{ $labels.pool }} is read-only";
+                }
+                {
+                  # Same blind-spot class as SystemdExporterNoUnitState: the
+                  # rules above are the ones that page on storage problems, and
+                  # every one of them goes silent if the exporter stops serving
+                  # the family under the name we query — which is exactly what
+                  # happened to `zfs_pool_capacity_ratio` above (it never
+                  # existed). `HostDown` only sees the exporter process dying,
+                  # not the metric disappearing underneath it.
+                  alert = "ZfsExporterNoPoolMetrics";
+                  expr = ''absent(zfs_pool_health) or absent(zfs_pool_free_bytes)'';
+                  for = "15m";
+                  labels.severity = "critical";
+                  annotations.summary = "ZFS exporter reports no pool metrics; pool health and capacity alerts are blind";
                 }
               ];
             }
