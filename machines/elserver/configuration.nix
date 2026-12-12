@@ -26,6 +26,7 @@ in
     ../../modules/vaultwarden.nix
     ../../modules/homelab-backup-keys.nix
     ../../modules/monitoring.nix
+    ../../modules/logging.nix
     ../../modules/actual.nix
     ../../modules/karakeep.nix
     ../../modules/offsite-backup.nix
@@ -216,6 +217,13 @@ in
   systemd.services.prometheus.unitConfig.ConditionPathIsMountPoint = ["/var/lib/prometheus2"];
   fileSystems."/var/lib/prometheus2" = {
     device = "ssd/data/prometheus";
+    fsType = "zfs";
+  };
+
+  # Loki index/chunks (modules/logging.nix). The module itself gates
+  # loki.service on this path being a mountpoint.
+  fileSystems."/var/lib/loki" = {
+    device = "ssd/data/loki";
     fsType = "zfs";
   };
   fileSystems."/data/grafana" = {
@@ -430,6 +438,16 @@ in
   # offsite-backup would mail the same alert twice. See modules/monitoring.nix
   # for the SMTP details.
   monitoring.alertEmail = "lucas@romeromail.de";
+
+  # Loki log collection (modules/logging.nix): Alloy ships the journal of a
+  # curated set of units to a local Loki, which Grafana queries through the
+  # provisioned Loki datasource. `dataDir` is the ZFS dataset below, so create
+  # it before the first deploy:
+  #
+  #   zfs create ssd/data/loki
+  #
+  # The systemd units to collect are in `monitoring.logs.units`.
+  monitoring.logs.enable = true;
 
   monitoring.disks = [
     {
