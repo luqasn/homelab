@@ -447,6 +447,18 @@ in
   #   zfs create ssd/data/loki
   #
   # The systemd units to collect are in `monitoring.logs.units`.
+  #
+  # Loki listens on 127.0.0.1:3100 only (no auth in Loki OSS, and the push API
+  # would be writable too), so Grafana at
+  # https://grafana.<internal domain> is the single entry point. Scripted access
+  # goes through the same door: create a Viewer service account in Grafana
+  # (Administration -> Users and access -> Service accounts), add a token to it
+  # and query e.g.
+  #
+  #   curl -H "Authorization: Bearer $TOKEN" \
+  #     'https://grafana.<internal domain>/api/datasources/proxy/uid/loki/loki/api/v1/query_range?query={unit="forgejo.service"}&limit=100'
+  #
+  # or POST the same LogQL to /api/ds/query. Do not keep the token in this repo.
   monitoring.logs.enable = true;
 
   monitoring.disks = [
