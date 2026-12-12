@@ -600,13 +600,42 @@ in
                   annotations.summary = "{{ $labels.instance }} CPU usage is {{ $value | humanize }}%";
                 }
                 {
-                  alert = "NodeMemoryUsageHigh";
+                  # A usage percentage is not a symptom: `used` includes every
+                  # page the kernel cannot reclaim *now* (page cache it can
+                  # drop, the ZFS ARC, container tmpfs, ...), so the number says
+                  # nothing about whether anyone actually had to wait for memory.
+                  # Here it sat at 80-96 % with the ZFS ARC alone swinging by
+                  # 4 GiB, and the old `MemAvailable`-based rule fired six times
+                  # in five days without a single stall (PSI was 0).
+                  #
+                  # Stall time is the symptom, so alert on that instead:
+                  # `stalled` is the share of the time in which *all* tasks
+                  # were blocked on memory, which is the machine being unusable
+                  # rather than merely busy. Deliberately not `waiting` (any
+                  # task blocked), which is nonzero most of the time and would
+                  # reproduce the noise.
+                  #
+                  # Calibration on elserver (24 days): the 1 h sum sits below
+                  # 33 s the whole time, and the one real incident — 02.12,
+                  # where the kernel OOM-killed four processes — peaked at
+                  # 418 s. 120 s/h (3.3 %) is a clean line between the two.
+                  # A 1 h window instead of `rate(...[5m])` on purpose: the
+                  # scrape gaps in that same incident made the 5 m rate
+                  # undefined at the moment it mattered, while `increase`
+                  # bridges them. The price is that the alert stays up for the
+                  # rest of its window after a burst dies down.
+                  #
+                  # NodeOomKill below is the only other memory rule: a fast or
+                  # cgroup-local kill can happen without the host ever stalling
+                  # (the 29.11 kills stayed under 0.4 % pressure), and that case
+                  # has no lead time to warn about anyway.
+                  alert = "NodeMemoryPressureHigh";
                   expr = ''
-                    (1 - node_memory_MemAvailable_bytes / node_memory_MemTotal_bytes) * 100 > 90
+                    increase(node_pressure_memory_stalled_seconds_total[1h]) > 120
                   '';
-                  for = "10m";
+                  for = "5m";
                   labels.severity = "warning";
-                  annotations.summary = "{{ $labels.instance }} memory usage is {{ $value | humanize }}%";
+                  annotations.summary = "{{ $labels.instance }} had all tasks stalled on memory for {{ $value | humanizeDuration }} in the last hour";
                 }
                 {
                   # elserver runs VMs and containers, so 2x cores is the point
