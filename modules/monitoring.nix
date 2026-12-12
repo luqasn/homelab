@@ -177,12 +177,14 @@ in
       # Grafana 13 does not bundle the Prometheus datasource in its core
       # plugins any more; it downloads it into ${dataDir}/plugins on first
       # startup. Pin it from nixpkgs instead, so a deploy is reproducible and
-      # does not depend on grafana.com being reachable at boot.
+      # does not depend on grafana.com being reachable at boot. The Loki
+      # datasource moved out of core the same way, so it is pinned too — but
+      # only on hosts that actually run Loki (modules/logging.nix).
       #
       # This switches Grafana to *only* these plugin directories, so plugins
       # installed through the UI stop being loaded — add them here instead
-      # (e.g. `pkgs.grafanaPlugins.loki`, `pkgs.grafanaPlugins.tempo`).
-      declarativePlugins = [ pkgs.grafanaPlugins.prometheus ];
+      # (e.g. `pkgs.grafanaPlugins.tempo`).
+      declarativePlugins = [ pkgs.grafanaPlugins.prometheus ] ++ lib.optional config.services.loki.enable pkgs.grafanaPlugins.loki;
 
       # Datasource and dashboards come from Nix instead of living only in
       # Grafana's sqlite database, so they survive a wiped dataDir and are
@@ -212,6 +214,27 @@ in
                 timeInterval = "1m";
                 # `gas:*_7d` rules average a week of 24 h windows; give the
                 # browser enough time before it gives up on a panel.
+                timeout = "60s";
+              };
+            }
+          ]
+          # Only provisioned where Loki actually runs (modules/logging.nix),
+          # so offsite-backup does not get a datasource pointing at nothing.
+          ++ lib.optionals config.services.loki.enable [
+            {
+              name = "Loki";
+              uid = "loki";
+              type = "loki";
+              access = "proxy";
+              url = "http://127.0.0.1:${toString config.monitoring.logs.port}";
+              editable = false;
+              isDefault = false;
+              jsonData = {
+                # A host's journal for a day can be thousands of lines; the UI
+                # is meant to show the tail, not the whole day.
+                maxLines = 1000;
+                # Loki returns entries newest-first; Grafana then does not
+                # have to reverse large result sets in the browser.
                 timeout = "60s";
               };
             }
