@@ -295,11 +295,24 @@ in
             }
 
             # offsite-backup hasn't been scraped successfully in 48h (i.e. the
-            # backup window hasn't run / host can't be reached). up is always
-            # present (0 while down), so min_over_time==0 means no success.
+            # backup window hasn't run / host can't be reached). `up` is 1 for
+            # every successful scrape and 0 for every failed one, and the box is
+            # powered off for part of the day on purpose, so a 0 sample inside
+            # the window is normal — what is not normal is *nothing but* 0
+            # samples. `min_over_time(...) == 0` fired on the single failed
+            # scrape of every nightly boot and never resolved (it was firing
+            # continuously from 2026-10-22 until this change).
+            #
+            # `absent` covers the other way to go blind: a target or scrape
+            # config removed from Prometheus leaves `up` with no samples at all,
+            # so there is no max to take and the alert would stay quiet.
             {
               alert = "OffsiteBackupUnreachable";
-              expr = ''min_over_time(up{job="offsite-backup-zfs"}[48h]) == 0'';
+              expr = ''
+                max_over_time(up{job="offsite-backup-zfs"}[48h]) == 0
+                or
+                absent(up{job="offsite-backup-zfs"})
+              '';
               for = "10m";
               labels.severity = "warning";
               annotations.summary = "offsite-backup has not been scraped successfully in 48h";

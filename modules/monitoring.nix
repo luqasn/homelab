@@ -401,15 +401,41 @@ in
               name = "rules";
               rules = [
                 {
+                  # The exporter's metric family is `systemd_*`, not
+                  # `node_systemd_*`: pdf/systemd_exporter builds its names with
+                  # namespace "systemd" (checked on the live instance,
+                  # 1740 `systemd_unit_state` series = 348 units x 5 states).
+                  # The previous `node_systemd_unit_state` matched nothing, so
+                  # this critical alert could never fire — while `up{job="systemd"}`
+                  # stayed 1 the whole time, so nothing else noticed either.
+                  # Verify the name before changing it again:
+                  #   curl -s 127.0.0.1:9558/metrics | grep '^systemd_unit_state'
                   alert = "systemd unit failed";
                   expr = ''
-                    node_systemd_unit_state{state="failed"} > 0
+                    systemd_unit_state{state="failed"} > 0
                   '';
                   for = "5m";
                   labels.severity = "critical";
                   annotations = {
                     summary = "Unit {{ $labels.name }} failed";
                   };
+                }
+                {
+                  # Guards the alert above against the way it actually broke: a
+                  # metric family that stops being reported under the name we
+                  # query (renamed by an exporter upgrade, filtered away by
+                  # --systemd.collector.unit-include/-exclude, collector
+                  # disabled) makes the failed-unit alert go quiet instead of
+                  # firing. `HostDown` cannot cover this: the exporter answers
+                  # /metrics and reports `up` = 1, it just no longer serves the
+                  # series we match on. Every unit carries all five states, so a
+                  # missing `state="failed"` family is abnormal, never "no
+                  # failed units".
+                  alert = "SystemdExporterNoUnitState";
+                  expr = ''absent(systemd_unit_state{state="failed"})'';
+                  for = "10m";
+                  labels.severity = "critical";
+                  annotations.summary = "systemd exporter reports no unit state; the failed-unit alert is blind";
                 }
               ];
             }
@@ -489,6 +515,16 @@ in
                   annotations.summary = "ZFS dataset {{ $labels.dataset }} is stale";
                 }
                 {
+                  # pdf/zfs_exporter has no `zfs_pool_capacity_ratio`; the two
+                  # capacity alerts below used to query it anyway, so neither
+                  # the 85% warning nor the 95% critical could ever fire (the
+                  # pool `small` has been above 85% for a while). Derive it from
+                  # the metrics the exporter does serve, once, instead of
+                  # inlining the division into both thresholds.
+                  record = "zfs:pool_capacity_ratio";
+                  expr = ''1 - (zfs_pool_free_bytes / zfs_pool_size_bytes)'';
+                }
+                {
                   # pdf/zfs_exporter exposes the pool health as a numeric code
                   # (0=ONLINE, 1=DEGRADED, 2=FAULTED, 3=OFFLINE, 4=UNAVAIL,
                   # 5=REMOVED, 6=SUSPENDED), so anything non-zero is bad. A
@@ -507,17 +543,17 @@ in
                   # 85% warning while this 95% critical is firing for the same
                   # pool.
                   alert = "ZfsPoolCapacityHigh";
-                  expr = ''zfs_pool_capacity_ratio * 100 > 85'';
+                  expr = ''zfs:pool_capacity_ratio * 100 > 85'';
                   for = "15m";
                   labels.severity = "warning";
-                  annotations.summary = "ZFS pool {{ $labels.pool }} is {{ $value | humanize }}% full";
+                  annotations.summary = "ZFS pool {{ $labels.pool }} on {{ $labels.instance }} is {{ $value | humanize }}% full";
                 }
                 {
                   alert = "ZfsPoolCapacityHigh";
-                  expr = ''zfs_pool_capacity_ratio * 100 > 95'';
+                  expr = ''zfs:pool_capacity_ratio * 100 > 95'';
                   for = "5m";
                   labels.severity = "critical";
-                  annotations.summary = "ZFS pool {{ $labels.pool }} is {{ $value | humanize }}% full";
+                  annotations.summary = "ZFS pool {{ $labels.pool }} on {{ $labels.instance }} is {{ $value | humanize }}% full";
                 }
                 {
                   alert = "ZfsPoolReadonly";
@@ -525,6 +561,20 @@ in
                   for = "5m";
                   labels.severity = "critical";
                   annotations.summary = "ZFS pool {{ $labels.pool }} is read-only";
+                }
+                {
+                  # Same blind-spot class as SystemdExporterNoUnitState: the
+                  # rules above are the ones that page on storage problems, and
+                  # every one of them goes silent if the exporter stops serving
+                  # the family under the name we query — which is exactly what
+                  # happened to `zfs_pool_capacity_ratio` above (it never
+                  # existed). `HostDown` only sees the exporter process dying,
+                  # not the metric disappearing underneath it.
+                  alert = "ZfsExporterNoPoolMetrics";
+                  expr = ''absent(zfs_pool_health) or absent(zfs_pool_free_bytes)'';
+                  for = "15m";
+                  labels.severity = "critical";
+                  annotations.summary = "ZFS exporter reports no pool metrics; pool health and capacity alerts are blind";
                 }
               ];
             }
