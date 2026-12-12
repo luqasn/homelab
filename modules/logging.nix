@@ -117,7 +117,8 @@ in
   options.monitoring.logs = {
     enable = lib.mkEnableOption ''
       Loki log collection with Alloy shipping a curated set of systemd units
-      from this host, plus the Grafana Loki datasource'';
+      from this host, plus the Grafana Loki datasource. Loki itself listens on
+      127.0.0.1 only, so Grafana is the only way in'';
 
     dataDir = lib.mkOption {
       type = lib.types.path;
@@ -145,8 +146,9 @@ in
       default = 3100;
       description = ''
         Loki's HTTP port, serving the push API, the query API and the (bare)
-        built-in UI. Bound to all interfaces, i.e. reachable on the LAN the
-        same way Prometheus is; Grafana talks to it over 127.0.0.1.
+        built-in UI. Bound to 127.0.0.1 only: Grafana is the only way in (see
+        {option}`enable`), so neither the query nor the push API is reachable
+        from the network.
       '';
     };
 
@@ -262,6 +264,15 @@ in
         The default is deliberately a curated list instead of "everything":
         user sessions, getty, mounts, scopes and per-container docker noise are
         the bulk of the journal and none of them say why a service is broken.
+
+        This list is also the *access* boundary, by decision: Loki OSS has no
+        per-stream authorization and Grafana OSS has no per-datasource
+        permissions (those are Enterprise), so every Grafana account and every
+        service-account token that can query the Loki datasource can read
+        everything shipped here. Treat each unit added below as visible to any
+        Grafana user, and keep logs that must stay private out of Loki
+        (read them with `journalctl` over SSH instead) rather than expecting a
+        permission to filter them.
       '';
     };
 
@@ -301,10 +312,21 @@ in
         analytics.reporting_enabled = false;
 
         server = {
-          http_listen_address = "0.0.0.0";
+          # Loopback only, deliberately — unlike Prometheus on 9001.
+          #
+          # Loki (OSS) has no authentication: `auth_enabled` is only the
+          # multi-tenancy switch (the X-Scope-OrgID header is a selector, not a
+          # credential), and native auth is enterprise-only. On the LAN that
+          # would mean anyone could read every shipped log line *and* push
+          # arbitrary entries into the history these logs are meant to be
+          # evidence for. Hosting Grafana is the supported way to gate it:
+          # Grafana talks to Loki over 127.0.0.1 and enforces its own login and
+          # its datasource permissions, so no port forwarding, nginx vhost or
+          # basic-auth file is needed, and Alloy's push stays on the host.
+          http_listen_address = "127.0.0.1";
           http_listen_port = cfg.port;
-          # gRPC is not used by a single-binary deployment; keep it off the
-          # LAN anyway.
+          # gRPC is not used by a single-binary deployment and has no auth
+          # either.
           grpc_listen_address = "127.0.0.1";
           grpc_listen_port = 9096;
         };
