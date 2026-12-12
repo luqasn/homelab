@@ -24,6 +24,11 @@ in
     };
 
     systemd.services.sabnzbd = {
+      # Same umask reason as sonarr.nix: SABnzbd unpacks completed downloads
+      # into the library tree (its categories point at /media/Serien, …), so
+      # the group must be able to write what it creates — and vice versa.
+      serviceConfig.UMask = lib.mkForce "0002";
+
       wants = [
         "sops-nix.service"
       ];

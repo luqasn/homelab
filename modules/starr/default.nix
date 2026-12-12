@@ -10,5 +10,7 @@
     ./sabnzbd
     ./sonarr.nix
     ./users.nix
+    # Shared /media permissions (setgid roots + per-service umask).
+    ./media.nix
   ];
 }

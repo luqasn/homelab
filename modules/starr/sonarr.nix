@@ -69,6 +69,17 @@ in
     };
 
     systemd.services.sonarr = {
+      # nixpkgs hardcodes UMask = 0022 for the servarr services, which makes the
+      # directories Sonarr creates (show/season folders) 0755: owned by sonarr,
+      # and merely readable for the rest of the `starr` group that SABnzbd and
+      # Radarr run in. With SABnzbd's categories unpacking into the same tree
+      # (sabnzbd/config.nix), that is a permanent source of "Access to the path
+      # … is denied" during imports. 0002 makes new files 0664 and new
+      # directories 0775, so every service in the group can write what another
+      # one created. modules/starr/media.nix pins the setgid bit on the shared
+      # roots so the group is inherited too.
+      serviceConfig.UMask = lib.mkForce "0002";
+
       wants = [
         "sops-nix.service"
       ];
