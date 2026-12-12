@@ -36,6 +36,24 @@ in
   imports = [ self.inputs.nixos-mailserver.nixosModules.mailserver ];
   services.postfix.enable = lib.mkForce false;
 
+  # nixos-mailserver 26.11 removed `mailserver.localDnsResolver` (it was only an
+  # indirection for `services.kresd.enable`) and now asserts that the system has
+  # a caching, recursive and DNSSEC-validating resolver. This is not cosmetic:
+  # Postfix validates DANE for outgoing SMTP (`smtp_dns_support_level =
+  # "dnssec"`) and needs the AD bit from the resolver it queries. The default
+  # resolver here is systemd-resolved (pulled in by `networking.useNetworkd`),
+  # which does no DNSSEC validation and strips AD, so DANE would silently
+  # degrade to opportunistic TLS. Run unbound as the local validating resolver
+  # instead: its `resolveLocalQueries` prepends 127.0.0.1 to
+  # `networking.nameservers`, and with resolved disabled /etc/resolv.conf points
+  # straight at unbound.
+  #
+  # Consequence: hostnames only the router's DNS knew (e.g. `*.fritz.box`) no
+  # longer resolve on this machine — internal services here are reached via
+  # public names or the `networking.hosts` entries below.
+  services.unbound.enable = true;
+  services.resolved.enable = false;
+
   users.users.postfix.group = "postfix";
   users.users.postfix.isSystemUser = true;
   users.groups.postfix = { };
@@ -81,7 +99,6 @@ in
   mailserver = {
     enable = true;
     stateVersion = 3;
-    localDnsResolver = false;
     acmeCertificateName = config.common.domain;
     fqdn = "mx.${config.common.domain}";
     domains = [ "romeromail.de" ];
