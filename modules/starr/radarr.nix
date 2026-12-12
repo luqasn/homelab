@@ -69,6 +69,10 @@ in
     };
 
     systemd.services.radarr = {
+      # Same umask reason as sonarr.nix: the shared `starr` group needs group
+      # write on what Radarr creates, or Sonarr/SABnzbd cannot touch it.
+      serviceConfig.UMask = lib.mkForce "0002";
+
       wants = [
         "sops-nix.service"
       ];
