@@ -244,8 +244,17 @@ in
   #
   # It authenticates with the existing Renovate bot PAT (config.sops.secrets.
   # renovate-token, `repo` scope) — the same bot whose token the workflows use
-  # as CI_BOT_TOKEN — via the Gitea/Forgejo-compatible `actions/runners/jobs`
-  # endpoint that runner autoscalers (e.g. KEDA) poll.
+  # as CI_BOT_TOKEN.
+  #
+  # The endpoint has to be `actions/tasks` (List Action Tasks): the
+  # `actions/runners/jobs` endpoint that runner autoscalers poll is wrapped in
+  # `v1.reqOwner`, i.e. it only answers for the repository *owner* or an
+  # instance admin, and a bot PAT gets 403 there. That was not a cosmetic
+  # problem — the loop below retried every 10 s, so the gate never observed an
+  # empty queue, never restarted the runner, and left `forgejo.service`
+  # emitting this 403 (6/min) into the journal forever instead. Verify the
+  # behaviour of a billing-sensitive endpoint before pointing a polling loop at
+  # it.
   systemd.services.forgejo-runner-restart-when-idle = {
     description = "Restart the Forgejo runner once no job is queued or running";
     after = [ "sops-nix.service" "network-online.target" ];
@@ -285,14 +294,23 @@ in
       sleep 15
 
       while :; do
-        if jobs=$(curl -fsS "''${auth[@]}" "$api/actions/runners/jobs"); then
-          # Filter client-side rather than with the `labels` query parameter: a
-          # buggy/empty server-side filter would look like an empty queue and
-          # restart the runner while a job is still running.
+        if jobs=$(curl -fsS "''${auth[@]}" "$api/actions/tasks?limit=30"); then
+          # `workflow_runs` is the wrapper Forgejo 15 returns; the `// .` keeps
+          # this working if a version returns the bare array.
+          #
+          # The task payload has no `runs_on` field, so the previous filter
+          # cannot be reproduced here. It does not need to be: this repository
+          # has exactly one runner (`native:host`), so a task that is waiting
+          # or running is by definition one of ours. The `limit=30` is safe for
+          # the same reason — while the runner is busy no new task can
+          # complete, so the running one cannot slide out of the newest page.
+          #
+          # Caveat: a workflow that asked for a label no runner serves would sit
+          # in `waiting` forever and hold this gate open until its 12h timeout
+          # (`TimeoutStartSec`), so nothing restarts the runner that generation.
           active=$(jq '
-            [ .[]
-              | select((.status == "waiting" or .status == "running")
-                       and ((.runs_on // []) | index("native")))
+            [ (.workflow_runs // .)[]
+              | select(.status == "waiting" or .status == "running")
             ] | length
           ' <<<"$jobs")
         else
