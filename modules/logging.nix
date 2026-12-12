@@ -48,7 +48,7 @@ let
       // relabel rules handed to the source this way; a `loki.relabel`
       // component *downstream* would only see the stripped label set.
       relabel_rules = loki.relabel.selected.rules
-      forward_to    = [loki.write.loki.receiver]
+      forward_to    = [loki.process.noise.receiver]
       labels        = {
         host = "${config.networking.hostName}",
       }
@@ -83,6 +83,27 @@ let
         action        = "keep"
       }
 
+      // Drop the duplicate copy of container output that Docker's journald
+      // log driver writes under `docker.service`.
+      //
+      // NixOS runs `virtualisation.oci-containers` containers in their own
+      // unit (`docker-<name>.service`), which captures the container's stdout
+      // directly, *and* the daemon forwards the same lines to the journal with
+      // `SYSLOG_IDENTIFIER=<12 hex container id>`. Both copies are collected
+      // (invidious-companion alone: 366 vs 343 lines for the same 30 min), so
+      // every container log line costs twice the SSD and shows up twice in a
+      // query. The unit copy is the better attribution, so the daemon's copy
+      // goes. Daemon messages of its own (`identifier="dockerd"`, e.g. a
+      // container that dies at start) do not match and stay.
+      rule {
+        source_labels = ["__journal__systemd_unit", "__journal_syslog_identifier"]
+        separator     = ";"
+        // `.` is left unescaped on purpose: `dockerXservice` cannot exist, and
+        // escaping in the Alloy string (`\\.`) is one more thing to get wrong.
+        regex         = "docker.service;[0-9a-f]{12}"
+        action        = "drop"
+      }
+
       // Debug lines are never worth the SSD wear; everything info and above
       // (0..6) is kept.
       rule {
@@ -103,6 +124,30 @@ let
       rule {
         source_labels = ["__journal_syslog_identifier"]
         target_label  = "identifier"
+      }
+    }
+
+    // Line-level noise that relabel rules cannot see (they only look at
+    // journal fields, not at MESSAGE).
+    loki.process "noise" {
+      forward_to = [loki.write.loki.receiver]
+
+      // nix-daemon prints one "accepted connection" + one "reaped child
+      // process" line per client connection — ~50/min while the CI runner
+      // builds, 17% of everything collected, and no information (the unit's
+      // real output, including `error:` lines, is unaffected).
+      //
+      // This is a filter rather than a fix because there is nothing to fix on
+      // our side: nix writes these at info level and journald cannot classify
+      // them lower (nix logs to stderr without a syslog priority, so every
+      // line ends up as `info`). Lowering the daemon's verbosity would need
+      // `--quiet` appended to the ExecStart that nixpkgs builds around
+      // `nix-nswrapper`, i.e. a `mkForce` of nixpkgs internals on the unit that
+      // every build on this host depends on — not worth the risk for log
+      // volume.
+      stage.drop {
+        expression          = "^(accepted connection from pid|reaped child process) "
+        drop_counter_reason = "nix_daemon_connection_chatter"
       }
     }
 
@@ -312,6 +357,15 @@ in
         analytics.reporting_enabled = false;
 
         server = {
+          # Loki logs its own bookkeeping at info — every query
+          # (`executing query`), every index-table lookup (`get or create
+          # table`, 38/min in this deployment), the streams-recalculation job,
+          # ... With a single-binary instance that made `loki.service` the
+          # single biggest source in the log store: 35 % of all entries, about
+          # its own operation. Warnings and errors (ingester problems, push
+          # failures, compactor issues) still come through.
+          log_level = "warn";
+
           # Loopback only, deliberately — unlike Prometheus on 9001.
           #
           # Loki (OSS) has no authentication: `auth_enabled` is only the

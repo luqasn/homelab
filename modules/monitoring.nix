@@ -172,6 +172,13 @@ in
           port = 3000;
           #    http_addr = "127.0.0.1";
         };
+        # Every datasource query is logged at info (`logger=query_data ...
+        # msg=queryData`, plus one `Plugin Request Completed` line per panel
+        # query). With dashboards on auto-refresh and Explore in use that made
+        # grafana.service one of the louder units in the log store, and the
+        # lines describe *our own queries*, not the server's health. Warnings
+        # (e.g. the `manifest watcher` poll messages) and errors still show up.
+        log.level = "warn";
       };
 
       # Grafana 13 does not bundle the Prometheus datasource in its core
