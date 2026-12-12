@@ -401,15 +401,41 @@ in
               name = "rules";
               rules = [
                 {
+                  # The exporter's metric family is `systemd_*`, not
+                  # `node_systemd_*`: pdf/systemd_exporter builds its names with
+                  # namespace "systemd" (checked on the live instance,
+                  # 1740 `systemd_unit_state` series = 348 units x 5 states).
+                  # The previous `node_systemd_unit_state` matched nothing, so
+                  # this critical alert could never fire — while `up{job="systemd"}`
+                  # stayed 1 the whole time, so nothing else noticed either.
+                  # Verify the name before changing it again:
+                  #   curl -s 127.0.0.1:9558/metrics | grep '^systemd_unit_state'
                   alert = "systemd unit failed";
                   expr = ''
-                    node_systemd_unit_state{state="failed"} > 0
+                    systemd_unit_state{state="failed"} > 0
                   '';
                   for = "5m";
                   labels.severity = "critical";
                   annotations = {
                     summary = "Unit {{ $labels.name }} failed";
                   };
+                }
+                {
+                  # Guards the alert above against the way it actually broke: a
+                  # metric family that stops being reported under the name we
+                  # query (renamed by an exporter upgrade, filtered away by
+                  # --systemd.collector.unit-include/-exclude, collector
+                  # disabled) makes the failed-unit alert go quiet instead of
+                  # firing. `HostDown` cannot cover this: the exporter answers
+                  # /metrics and reports `up` = 1, it just no longer serves the
+                  # series we match on. Every unit carries all five states, so a
+                  # missing `state="failed"` family is abnormal, never "no
+                  # failed units".
+                  alert = "SystemdExporterNoUnitState";
+                  expr = ''absent(systemd_unit_state{state="failed"})'';
+                  for = "10m";
+                  labels.severity = "critical";
+                  annotations.summary = "systemd exporter reports no unit state; the failed-unit alert is blind";
                 }
               ];
             }
