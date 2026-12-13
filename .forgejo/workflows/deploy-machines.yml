@@ -156,12 +156,29 @@ jobs:
         #
         # Omitting the TARGET-PATH puts zfs-autobackup in snapshot-only mode: it
         # creates the same `offsite-...` snapshots the nightly backup uses, but
-        # sends nothing. (The next nightly offsite run replicates them, and the
-        # shared `offsite` label keeps them within the normal retention.)
+        # sends nothing; the next nightly offsite run replicates them.
         # --allow-empty guarantees a snapshot exists even when nothing changed
         # since the last nightly run, so every deploy has a distinct rollback
         # point. zfs-autobackup is in elserver's environment.systemPackages
         # (modules/homelab.nix), so it is already on the host.
+        #
+        # --no-thinning is NOT optional: snapshot-only mode still applies the
+        # source half of the retention schedule (`--keep-source`, default
+        # `10,1d1w,1w1m,1m1y`), and this host collects far more snapshots than
+        # the target — one per deploy here versus one per nightly run. Letting a
+        # deploy thin fills the "last 10" window with deploy snapshots and drops
+        # older intra-day ones, including the snapshot the target is still based
+        # on. The target then holds data-bearing snapshots that are no longer on
+        # the source; zfs-autobackup calls those incompatible, refuses to send
+        # anything for that dataset
+        #   FAILED: Please destroy incompatible snapshots on target, or use
+        #           --destroy-incompatible
+        # and keeps failing every night until they age out of the target's own
+        # retention — so that dataset silently stops being backed up. That is
+        # exactly how `zroot/local/home` and `small/apps/nextcloud/data_encrypted`
+        # broke on 2026-12-12 (their last offsite copy is from 2026-12-10).
+        # Thinning therefore happens only in the nightly run, which thins source
+        # and target together and never drops the snapshot they have in common.
         run: |
           set -euo pipefail
           export PATH="/run/current-system/sw/bin:$PATH"
@@ -172,7 +189,7 @@ jobs:
             -o StrictHostKeyChecking=accept-new \
             -o UserKnownHostsFile="$HOME/.ssh/known_hosts" \
             -i "$HOME/.ssh/homelab_deploy" \
-            root@elserver '/run/current-system/sw/bin/zfs-autobackup -v --allow-empty offsite'
+            root@elserver '/run/current-system/sw/bin/zfs-autobackup -v --allow-empty --no-thinning offsite'
 
       - name: Update all machines
         run: |
