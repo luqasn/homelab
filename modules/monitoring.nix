@@ -16,25 +16,6 @@ let
       ${pkgs.smartmontools}/bin/smartctl -i -d ata -n standby /dev/disk/by-id/${deviceId}
     '';
 
-  # With `--collector.dataset-snapshot` + `--properties.dataset-snapshot=...`
-  # (see the zfs exporter below) pdf/zfs_exporter emits the snapshot copy of
-  # *every* listed property. The four byte families therefore exist once per
-  # snapshot, which made them ~17k series each (~68k total, ~57% of the whole
-  # TSDB) while nothing ever queries the snapshot variants:
-  #   - `zfs:dataset_used_bytes` filters `type="filesystem"`
-  #   - the offsite freshness/lag rules only use `zfs_dataset_creation_timestamp`
-  # Drop the snapshot byte families at ingest and keep everything else, so
-  # per-snapshot sizes are still available for `type="filesystem"` and the
-  # creation timestamps stay intact.
-  dropSnapshotSizeMetrics = {
-    source_labels = [
-      "__name__"
-      "type"
-    ];
-    regex = "zfs_dataset_(logical_used|referenced|used|written)_bytes;snapshot";
-    action = "drop";
-  };
-
   # "Normal" gas consumption as a function of the outdoor temperature, used to
   # separate weather-driven heating gas from everything else (tap/shower water,
   # cooking, waste).
@@ -384,17 +365,29 @@ in
             listenAddress = "localhost";
             # The `dataset-snapshot` collector is disabled by default in
             # pdf/zfs_exporter (it can be expensive on systems with many
-            # snapshots). Enable it and add `creation` to its property set so
+            # snapshots). Enable it and collect *only* `creation`, so
             # per-snapshot creation timestamps are exposed natively as
             #   zfs_dataset_creation_timestamp{name="...",pool="...",type="snapshot"}
             # which drives the offsite-backup freshness/lag rules in
-            # modules/offsite-backup.nix. `creation` is not in the default
-            # snapshot props (logicalused,referenced,used,written), so it must
-            # be appended explicitly or the creation metric won't exist for
-            # snapshots at all.
+            # modules/offsite-backup.nix.
+            #
+            # Do not add the default snapshot props back:
+            # `--properties.dataset-snapshot` defaults to
+            # logicalused,referenced,used,written and zfs_exporter runs one
+            # `zfs get -Hprt snapshot -o name,property,value` per pool, i.e.
+            # one output row per (snapshot × property). Those four only feed
+            # the *snapshot* copy of the dataset byte metrics, which nothing
+            # queries (`zfs:dataset_used_bytes` filters `type="filesystem"`),
+            # and the ingest-side drop that used to discard them still paid for
+            # the collection: with 17k snapshots (12.6k of them stale
+            # `@ix-applications-backup-*` leftovers since deleted) a scrape was
+            # ~84k rows, took ~10 s against <0.3 s for every other job, and
+            # missed the 8 s `--deadline` on *every* scrape (720
+            # `status=delayed ... context deadline exceeded` warnings/day at
+            # the 2m interval).
             extraFlags = [
               "--collector.dataset-snapshot"
-              "--properties.dataset-snapshot=logicalused,referenced,used,written,creation"
+              "--properties.dataset-snapshot=creation"
             ];
           };
         })
@@ -1073,15 +1066,17 @@ in
       ++ lib.optionals config.services.prometheus.exporters.zfs.enable [
         {
           job_name = "zfs";
-          # This job alone produced ~74% of all scraped samples (86k of 117k per
-          # scrape) and the datasets/snapshots it describes only change on the
-          # order of hours: snapshots are created once a night and used bytes
-          # barely move. 2m instead of 60s halves that with no loss of alerting
-          # resolution. Do not go to 5m: the default `query.lookback-delta` is
-          # 5m, so instant queries/panels would start showing gaps.
+          # Before the snapshot collector was reduced to `creation` (see the
+          # exporter above) this job alone produced ~74% of all scraped samples
+          # (86k of 117k per scrape) and took ~10 s; it is also the only job on
+          # a 2m interval. The datasets/snapshots it describes only change on
+          # the order of hours: snapshots are created once a night and used
+          # bytes barely move. 2m instead of 60s halves that with no loss of
+          # alerting resolution. Do not go to 5m: the default
+          # `query.lookback-delta` is 5m, so instant queries/panels would start
+          # showing gaps.
           scrape_interval = "2m";
           scrape_timeout = "30s";
-          metric_relabel_configs = [ dropSnapshotSizeMetrics ];
           static_configs = [
             { targets = [ "localhost:${toString config.services.prometheus.exporters.zfs.port}" ]; }
           ];
@@ -1112,10 +1107,8 @@ in
         # Keep the default 60s interval here (unlike the local `zfs` job): the
         # host is only up for ~5 minutes per night, so a coarser interval would
         # leave just one or two scrapes in that window. Fly-by scrapes of a
-        # powered-off host cost nothing in storage. The snapshot byte families
-        # are dropped for the same reason as in the local job.
+        # powered-off host cost nothing in storage.
         job_name = "offsite-backup-zfs";
-        metric_relabel_configs = [ dropSnapshotSizeMetrics ];
         static_configs = [
           {
             targets = [
