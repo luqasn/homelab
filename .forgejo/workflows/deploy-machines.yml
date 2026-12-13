@@ -189,7 +189,7 @@ jobs:
             -o StrictHostKeyChecking=accept-new \
             -o UserKnownHostsFile="$HOME/.ssh/known_hosts" \
             -i "$HOME/.ssh/homelab_deploy" \
-            root@elserver '/run/current-system/sw/bin/zfs-autobackup -v --allow-empty --no-thinning offsite'
+            root@elserver '/run/current-system/sw/bin/zfs-autobackup -v --allow-empty --no-thinning --no-holds offsite'
 
       - name: Update all machines
         run: |
