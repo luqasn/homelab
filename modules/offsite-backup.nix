@@ -154,6 +154,13 @@ in
       curl
     ];
     script = ''
+      # This nightly run is the only place allowed to thin: it applies the
+      # retention schedule to source and target in the same pass and never drops
+      # the snapshot both sides have in common. The deploy workflow's
+      # snapshot-only run passes --no-thinning for that reason — if it thinned,
+      # the source would discard the snapshot the target is still based on and
+      # the dataset would stop replicating with "incompatible snapshots on
+      # target" (see .forgejo/workflows/deploy-machines.yml).
       zfs-autobackup -v --clear-mountpoint --destroy-missing 14d --no-holds --set-properties readonly=on --ssh-target ${offsiteBackupHost} offsite backup/proxmox
 
       curl -m 5 --retry 3 https://ping.checklyhq.com/149e341d-fd4e-4e22-a3eb-aa816c8f7444
