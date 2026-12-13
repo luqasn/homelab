@@ -195,8 +195,13 @@ in
 
       # Datasource and dashboards come from Nix instead of living only in
       # Grafana's sqlite database, so they survive a wiped dataDir and are
-      # reviewable in git. The dashboard itself lives in
-      # modules/grafana-dashboards/, which the file provider watches.
+      # reviewable in git. The dashboards live in
+      # modules/grafana-dashboards/ (host-health, storage-zfs, services, logs,
+      # and the bespoke gas dashboard), which the file provider watches: a new
+      # JSON file there is provisioned on the next deploy without a Nix change.
+      # Every panel query is checked against the live Prometheus/Loki before it
+      # is committed — a dashboard that queries a metric family the exporter
+      # does not serve looks plausible and stays silently empty.
       provision = {
         datasources.settings = {
           apiVersion = 1;
