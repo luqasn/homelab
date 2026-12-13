@@ -193,7 +193,15 @@ in
     serviceConfig = {
       Type = "oneshot";
       TimeoutSec = 300;
-      ExecStart = config.sops.templates."offsite-backup-off".path;
+      # Run the rendered script through bash, never `ExecStart = <path>`
+      # directly: sops-nix mounts the secrets filesystem (`/run/secrets.d`,
+      # reachable as `/run/secrets`) with MS_NOEXEC, so executing a template in
+      # place always fails with
+      #   Failed at step EXEC spawning /run/secrets/rendered/offsite-backup-off:
+      #   Permission denied
+      # regardless of the template's `mode`. bash only needs read access, which
+      # is why turn-on above is wrapped the same way (commit a06911f).
+      ExecStart = "${pkgs.bash}/bin/bash ${config.sops.templates."offsite-backup-off".path}";
     };
     restartIfChanged = false;
   };
