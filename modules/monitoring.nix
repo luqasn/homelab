@@ -6,6 +6,9 @@
 }:
 let
   cfg = config.monitoring;
+  # TLS expiry probing is only configured on the host that serves the shared
+  # certificate (elserver); see monitoring.tlsExpiryTargets.
+  sslEnabled = cfg.tlsExpiryTargets != [ ];
   utils = import ../lib {
     inherit config;
     inherit lib;
@@ -104,6 +107,24 @@ in
 
     default = [ ];
     description = "List of disks to monitor via the script exporter.";
+  };
+
+  options.monitoring.tlsExpiryTargets = lib.mkOption {
+    type = lib.types.listOf lib.types.str;
+    default = [ ];
+    description = ''
+      Hostnames whose TLS certificate is probed over HTTPS by
+      blackbox_exporter (IPv4 preferred), with alerts when the certificate is
+      close to expiry or when a probe stops yielding certificate data. An
+      empty list (the default) disables the exporter, its scrape job and the
+      rules.
+
+      One public and one internal hostname is enough: every nginx vhost uses
+      the same wildcard certificate (common.domain), and the two probes cover
+      both the public listeners (0.0.0.0/::) and the internal-only ones
+      (common.internalIp). Add another hostname only when it serves a separate
+      certificate; each target alerts on its own instance.
+    '';
   };
   ##########################################################################
   # Alerting
@@ -359,6 +380,32 @@ in
           };
 
         }
+        (lib.optionalAttrs sslEnabled {
+          blackbox = {
+            enable = true;
+            listenAddress = "127.0.0.1";
+            port = 9115;
+            configFile = pkgs.writeText "blackbox-https.yml" (
+              builtins.toJSON {
+                modules.https_cert = {
+                  prober = "http";
+                  timeout = "5s";
+                  http = {
+                    # The certificate is captured during the TLS handshake, so
+                    # IPv4 is enough even for the public vhosts that also have
+                    # AAAA records (internal vhosts are IPv4-only anyway).
+                    preferred_ip_protocol = "ip4";
+                    # Follow redirects (most vhosts send / to a login page).
+                    # probe_success is not what the expiry rules read:
+                    # probe_ssl_earliest_cert_expiry is emitted as soon as the
+                    # TLS handshake completed, whatever the final HTTP status.
+                    follow_redirects = true;
+                  };
+                };
+              }
+            );
+          };
+        })
         (lib.optionalAttrs (config.boot.supportedFilesystems.zfs or false) {
           zfs = {
             enable = true;
@@ -978,7 +1025,63 @@ in
             }
           ];
         })
-      ];
+      ] ++ lib.optional sslEnabled (pkgs.writeText "monitoring-ssl.rules.json" (builtins.toJSON {
+        groups = [
+          {
+            name = "ssl";
+            rules = [
+              {
+                alert = "SslCertificateExpirySoon";
+                expr = ''
+                  probe_ssl_earliest_cert_expiry{job="blackbox-https"} - time() < 21 * 86400
+                '';
+                for = "1h";
+                labels.severity = "warning";
+                annotations.summary = "TLS certificate for {{ $labels.instance }} expires in {{ $value | humanizeDuration }}";
+              }
+              {
+                alert = "SslCertificateExpirySoon";
+                expr = ''
+                  probe_ssl_earliest_cert_expiry{job="blackbox-https"} - time() < 7 * 86400
+                '';
+                for = "10m";
+                labels.severity = "critical";
+                annotations.summary = "TLS certificate for {{ $labels.instance }} expires in {{ $value | humanizeDuration }}";
+              }
+              {
+                # A probe that fails before the TLS handshake (DNS, connect,
+                # handshake error) does not emit probe_ssl_earliest_cert_expiry
+                # for that target, so the expiry rules above would simply go
+                # quiet for it instead of firing. `up == 1` says the scrape of
+                # the exporter itself worked, so the missing ssl metric is the
+                # probe's fault; HostDown covers the exporter being down.
+                alert = "SslCertificateProbeFailed";
+                expr = ''
+                  up{job="blackbox-https"} == 1
+                  unless on(instance)
+                  probe_ssl_earliest_cert_expiry{job="blackbox-https"}
+                '';
+                for = "10m";
+                labels.severity = "warning";
+                annotations.summary = "TLS certificate probe for {{ $labels.instance }} returns no certificate data";
+              }
+              {
+                # Blind-spot guard like SystemdExporterNoUnitState /
+                # ZfsExporterNoPoolMetrics: if the job disappears altogether
+                # (blackbox disabled, scrape config dropped, metric family
+                # renamed) there is no `up` series to trigger HostDown and no
+                # per-target series for the rule above, so the expiry alerts
+                # would be silent. Check the whole family for absence.
+                alert = "SslCertificateNoMetrics";
+                expr = ''absent(probe_ssl_earliest_cert_expiry{job="blackbox-https"})'';
+                for = "15m";
+                labels.severity = "critical";
+                annotations.summary = "blackbox TLS probes report no certificate expiry metrics; certificate expiry alerting is blind";
+              }
+            ];
+          }
+        ];
+      }));
 
       scrapeConfigs = [
         {
@@ -1114,6 +1217,40 @@ in
             targets = [
               "${config.monitoring.scrapeOffsiteBackup}:${toString config.services.prometheus.exporters.zfs.port}"
             ];
+          }
+        ];
+      }
+      ++ lib.optional sslEnabled {
+        # Blackbox TLS probe for each configured hostname. The usual blackbox
+        # relabel pattern: the target URL is handed to the exporter as
+        # __param_target, the instance label is the bare hostname, and
+        # __address__ points at the local exporter.
+        job_name = "blackbox-https";
+        metrics_path = "/probe";
+        params.module = [ "https_cert" ];
+        # 2m like the zfs job: expiry moves on the order of days, and a 5m
+        # interval equals the default query lookback, which makes instant
+        # queries and the rules flicker between scrapes. scrape_timeout stays
+        # above the exporter's 5s probe timeout.
+        scrape_interval = "2m";
+        scrape_timeout = "10s";
+        static_configs = [
+          { targets = map (host: "https://${host}") cfg.tlsExpiryTargets; }
+        ];
+        relabel_configs = [
+          {
+            source_labels = [ "__address__" ];
+            target_label = "__param_target";
+          }
+          {
+            source_labels = [ "__address__" ];
+            regex = "https://(.*)";
+            target_label = "instance";
+            replacement = "$1";
+          }
+          {
+            target_label = "__address__";
+            replacement = "127.0.0.1:${toString config.services.prometheus.exporters.blackbox.port}";
           }
         ];
       };
