@@ -216,8 +216,12 @@ in
     # http://web.archive.org/web/20200513043150/https://ownyourbits.com/2019/06/29/understanding-and-improving-nextcloud-previews/
 
     # Environment for the lego deSEC DNS-01 challenge, see
-    # security.acme.certs.${config.common.domain}.environmentFile above.
-    environment.etc."acme-desec.env".text = "DESEC_TTL=60\n";
+    # security.acme.certs.${config.common.domain}.environmentFile below.
+    # deSEC rejects RRset TTLs below 900 s ({ "ttl": [ "Ensure this value is
+    # greater than or equal to 900." ] }), so 900 is the shortest allowed.
+    # That is still short enough for the 1 h failed-renewal retry interval:
+    # cached challenge RRsets/NODATA expire well before the next attempt.
+    environment.etc."acme-desec.env".text = "DESEC_TTL=900\n";
 
     security.acme = {
       acceptTerms = true;
@@ -261,7 +265,8 @@ in
           # the one used by lego's propagation pre-check) keep serving the
           # previous challenge RRset or a cached NODATA for the same name across
           # retries, turning a single failure into a run of failed validations.
-          # Keep the challenge TTL short instead (file created below).
+          # Lower it to the shortest TTL deSEC accepts (900 s, see the
+          # environment.etc entry above) and retry at most hourly.
           environmentFile = "/etc/acme-desec.env";
           # Default is 15 min (96 retries/day). A misconfigured challenge then
           # hits Let's Encrypt's 1,152-consecutive-authorization-failures limit
