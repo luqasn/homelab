@@ -245,10 +245,21 @@ in
           ];
           dnsProvider = "desec";
           dnsResolver = "9.9.9.9:53";
-          # Used to be the single `dnsPropagationCheck = true`, which enabled
-          # both lego checks. nixpkgs split it into these two options.
+          # Authoritative pre-check only. lego's recursive pre-check asks the
+          # recursive resolver from `dnsResolver` (Quad9) for the TXT at the
+          # CNAME target. Before Present creates the record, lego's own CNAME
+          # lookup has already queried that fresh target name, so Quad9 holds a
+          # negative (NXDOMAIN) answer for it for up to the zone's negative TTL
+          # (300 s). If the pre-check starts while that cache is live it keeps
+          # getting NXDOMAIN for the whole 2-minute propagation timeout even
+          # though deSEC's authoritative servers already serve the TXT — seen
+          # 2026-12-15 on coder.acme.example.com and luqasn.acme.example.com, while
+          # internal.acme.example.com and *.example.com validated fine. The
+          # authoritative check asks the zone's own nameservers directly and is
+          # the gate that matters; the recursive check is off by default in
+          # nixpkgs.
           dnsAuthoritativePropagationCheck = true;
-          dnsRecursivePropagationCheck = true;
+          dnsRecursivePropagationCheck = false;
           # The `_acme-challenge.<name>` records live in the Namecheap zone and
           # are CNAMEs into the deSEC-hosted `acme.example.com` zone. They must
           # point at a *non-apex* name there (e.g. `luqasn.acme.example.com`):
