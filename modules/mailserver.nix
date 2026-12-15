@@ -34,7 +34,24 @@ let
 in
 {
   imports = [ self.inputs.nixos-mailserver.nixosModules.mailserver ];
+  # Postfix is deliberately off: mail is pulled from the upstream host by
+  # mail-sync into dovecot, and nothing here sends through a local MTA.
+  #
+  # nixos-mailserver still attaches wants/requires to systemd.services.postfix
+  # and adds postfix.service to the ACME certificate's reloadServices. With
+  # services.postfix disabled that leaves a postfix.service unit fragment with
+  # no ExecStart ("Unit postfix.service has a bad unit file setting"), and the
+  # cert renewal's ExecStartPost
+  # `systemctl try-reload-or-restart ... postfix.service` then fails before
+  # enqueueing anything — leaving nginx on the old certificate even though the
+  # new one was installed.
+  #
+  # Mask the phantom unit (a disabled unit is a symlink to /dev/null) instead
+  # of rewriting reloadServices: systemctl ignores masked units for
+  # try-reload-or-restart, so every service that nginx, nixos-mailserver or a
+  # future module adds to reloadServices still gets reloaded.
   services.postfix.enable = lib.mkForce false;
+  systemd.services.postfix.enable = lib.mkForce false;
 
   # nixos-mailserver 26.11 removed `mailserver.localDnsResolver` (it was only an
   # indirection for `services.kresd.enable`) and now asserts that the system has
