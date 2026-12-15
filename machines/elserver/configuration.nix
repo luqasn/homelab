@@ -439,6 +439,17 @@ in
   # for the SMTP details.
   monitoring.alertEmail = "lucas@romeromail.de";
 
+  # Probe the shared wildcard certificate (vault.example.com, forgejo…,
+  # *.internal.example.com vhosts all use the same ACME cert) through one public
+  # and one internal vhost. The internal vhost listens only on
+  # common.internalIp, so probing it as well covers the internal listener path;
+  # the public one covers the externally bound vhosts. See
+  # modules/monitoring.nix (monitoring.tlsExpiryTargets).
+  monitoring.tlsExpiryTargets = [
+    "vault.${config.common.domain}"
+    "forgejo.${config.common.internalDomain}"
+  ];
+
   # Loki log collection (modules/logging.nix): Alloy ships the journal of a
   # curated set of units to a local Loki, which Grafana queries through the
   # provisioned Loki datasource. `dataDir` is the ZFS dataset below, so create

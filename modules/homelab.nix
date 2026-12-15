@@ -215,6 +215,10 @@ in
     # Values taken from
     # http://web.archive.org/web/20200513043150/https://ownyourbits.com/2019/06/29/understanding-and-improving-nextcloud-previews/
 
+    # Environment for the lego deSEC DNS-01 challenge, see
+    # security.acme.certs.${config.common.domain}.environmentFile above.
+    environment.etc."acme-desec.env".text = "DESEC_TTL=60\n";
+
     security.acme = {
       acceptTerms = true;
       defaults = {
@@ -241,6 +245,30 @@ in
           # both lego checks. nixpkgs split it into these two options.
           dnsAuthoritativePropagationCheck = true;
           dnsRecursivePropagationCheck = true;
+          # The `_acme-challenge.<name>` records live in the Namecheap zone and
+          # are CNAMEs into the deSEC-hosted `acme.example.com` zone. They must
+          # point at a *non-apex* name there (e.g. `luqasn.acme.example.com`):
+          # lego's deSEC provider calls dns01.ExtractSubDomain(effectiveFQDN,
+          # zone), which fails with "no subdomain because the domain and the zone
+          # are identical" when the CNAME target is the zone apex itself. That
+          # is not expressible here (the records are managed outside this repo),
+          # but it is why renewal fails with DNS errors instead of ever
+          # presenting a TXT record.
+          #
+          # lego's deSEC provider defaults its TXT records to a 1 h TTL
+          # (DESEC_TTL). The acme service retries failed renewals every 15 min
+          # by default; with a 1 h TTL, recursive resolvers (including LE's and
+          # the one used by lego's propagation pre-check) keep serving the
+          # previous challenge RRset or a cached NODATA for the same name across
+          # retries, turning a single failure into a run of failed validations.
+          # Keep the challenge TTL short instead (file created below).
+          environmentFile = "/etc/acme-desec.env";
+          # Default is 15 min (96 retries/day). A misconfigured challenge then
+          # hits Let's Encrypt's 1,152-consecutive-authorization-failures limit
+          # within ~12 days and the identifiers get paused (HTTP 429 with an
+          # unpause link). Retry hourly instead; after fixing the cause, restart
+          # acme-order-renew-${config.common.domain}.service to retry at once.
+          renewIntervalFailed = "1h";
           credentialFiles = {
             "DESEC_TOKEN_FILE" = config.sops.secrets.desec-token.path;
           };
