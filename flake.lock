@@ -514,6 +514,22 @@
         "type": "github"
       }
     },
+    "nixpkgs-small": {
+      "locked": {
+        "lastModified": 1797519432,
+        "narHash": "sha256-9kx+mgSXfRO2Aeqvf4VDPLkHrmzzr/n3JvgZCT3cbwE=",
+        "owner": "NixOS",
+        "repo": "nixpkgs",
+        "rev": "e129621280a356c2adfcc2b11a974a267647a518",
+        "type": "github"
+      },
+      "original": {
+        "owner": "NixOS",
+        "ref": "nixos-unstable-small",
+        "repo": "nixpkgs",
+        "type": "github"
+      }
+    },
     "odysseus": {
       "inputs": {
         "flake-compat": "flake-compat_3",
@@ -546,6 +562,7 @@
         "nixos-mailserver": "nixos-mailserver",
         "nixos-vex": "nixos-vex",
         "nixpkgs": "nixpkgs",
+        "nixpkgs-small": "nixpkgs-small",
         "odysseus": "odysseus"
       }
     },

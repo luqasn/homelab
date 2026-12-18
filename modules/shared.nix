@@ -7,6 +7,16 @@
   ...
 }:
 {
+  # Take PHP 8.5.13 prebuilt from nixos-unstable-small. The rest of the system
+  # stays on nixos-unstable, where heavy packages remain available from the
+  # binary cache.
+  nixpkgs.overlays = [
+    (final: prev: {
+      php = self.inputs.nixpkgs-small.legacyPackages.${prev.stdenv.hostPlatform.system}.php85;
+      php85 = self.inputs.nixpkgs-small.legacyPackages.${prev.stdenv.hostPlatform.system}.php85;
+    })
+  ];
+
   imports = [
     # Per-system OpenVEX feed for the vulnerability scan
     # (.forgejo/workflows/vuln-scan.yml): adds `system.build.vexFeed`, which
