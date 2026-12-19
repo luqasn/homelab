@@ -37,6 +37,7 @@ let
     "ssd/data/homeassistant"
     "ssd/data/freshrss"
     "ssd/data/odysseus"
+    "ssd/data/seerr"
     "zroot/local/lib"
   ];
   missingBackupExpr = lib.concatMapStringsSep " or\n" (
