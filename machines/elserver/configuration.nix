@@ -22,6 +22,7 @@ in
     ../../modules/remote-unlock-tailscale.nix
     ../../modules/homelab.nix
     ../../modules/jellyfin.nix
+    ../../modules/seerr.nix
     ../../modules/nextcloud.nix
     ../../modules/vaultwarden.nix
     ../../modules/homelab-backup-keys.nix
@@ -420,6 +421,17 @@ in
     device = "ssd/data/odysseus";
     fsType = "zfs";
   };
+
+  # Seerr's settings and SQLite database live in /var/lib/seerr. Gate the
+  # service on the mount so a failed dataset import cannot write into /var/lib
+  # on the root dataset. Create the dataset once before the first deploy:
+  #   zfs create ssd/data/seerr
+  #   zfs set autobackup:offsite=true ssd/data/seerr
+  fileSystems."/var/lib/seerr" = {
+    device = "ssd/data/seerr";
+    fsType = "zfs";
+  };
+  systemd.services.seerr.unitConfig.ConditionPathIsMountPoint = [ "/var/lib/seerr" ];
 
 
 
