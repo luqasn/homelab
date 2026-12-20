@@ -44,9 +44,11 @@ let
       hideAvailable = false;
       hideBlocklisted = false;
       hideRequested = false;
-      localLogin = true;
+      # Jellyfin is the identity provider; hide the unused local-password form.
+      localLogin = false;
       mediaServerLogin = true;
-      newPlexLogin = false;
+      # Allow non-admin Jellyfin users to sign in after the first admin exists.
+      newPlexLogin = true;
       discoverRegion = "";
       streamingRegion = "US";
       originalLanguage = "en|de";
@@ -54,7 +56,10 @@ let
       blocklistLanguage = "";
       blocklistedTags = "";
       blocklistedTagsLimit = 50;
-      mediaServerType = 2; # MediaServerType.JELLYFIN
+      # Seed for the one-time setup wizard. Seerr 3.5.2's normal login route
+      # requires serverType on the first admin login, which only the setup
+      # wizard sends; after setup the runtime settings file is kept as-is.
+      mediaServerType = 4; # MediaServerType.NOT_CONFIGURED
       partialRequestsEnabled = true;
       enableSpecialEpisodes = false;
       locale = "en";
@@ -64,7 +69,9 @@ let
 
     jellyfin = {
       name = "Jellyfin";
-      ip = jellyfinHost;
+      # Empty so the setup wizard accepts the Jellyfin URL from the form;
+      # preStart still talks to jellyfinHost when syncing libraries.
+      ip = "";
       port = jellyfinPort;
       useSsl = false;
       urlBase = "";
@@ -128,9 +135,9 @@ let
     ];
 
     public = {
-      # Skip the first-run wizard; the admin signs in with their Jellyfin
-      # account, which creates the Seerr admin user.
-      initialized = true;
+      # Show the one-time setup wizard so the first Jellyfin admin login can
+      # create the Seerr admin user and start the scheduled jobs.
+      initialized = false;
     };
 
     network = {
@@ -227,12 +234,15 @@ in
     configDir = "/var/lib/seerr";
   };
 
+  # Seed file only; seerr.service's preStart copies it into configDir while
+  # the Seerr database has no users, then leaves the runtime settings file
+  # alone so the setup-created admin and UI changes persist across deploys.
   sops.templates."seerr-settings.json" = {
-    path = "${config.services.seerr.configDir}/settings.json";
+    path = "/run/seerr-settings.seed.json";
     content = lib.generators.toJSON { } settings;
-    owner = "seerr";
-    group = "seerr";
-    mode = "0660";
+    owner = "root";
+    group = "root";
+    mode = "0400";
     restartUnits = [ "seerr.service" ];
   };
 
@@ -325,6 +335,7 @@ SQL
       pkgs.coreutils
       pkgs.curl
       pkgs.jq
+      pkgs.sqlite
     ];
     environment = {
       HOST = "127.0.0.1";
@@ -333,8 +344,20 @@ SQL
       set -euo pipefail
 
       settings=${lib.escapeShellArg "${config.services.seerr.configDir}/settings.json"}
+      db=${lib.escapeShellArg "${config.services.seerr.configDir}/db/db.sqlite3"}
       key="$(tr -d '\n' < "$CREDENTIALS_DIRECTORY/jellyfin_api_key")"
       base="http://${jellyfinHost}:${toString jellyfinPort}"
+
+      # Seed the declarative config only while Seerr has no users yet. Once
+      # the setup wizard has created the admin, keep the runtime settings
+      # (including the admin's UI changes) across deploys.
+      users=1
+      if [ -f "$db" ]; then
+        users="$(sqlite3 "$db" "SELECT count(*) FROM user;" 2>/dev/null || echo 0)"
+      fi
+      if [ ! -f "$settings" ] || [ "$users" = "0" ]; then
+        install -m 0660 "$CREDENTIALS_DIRECTORY/seerr_settings" "$settings"
+      fi
 
       folders=""
       i=0
@@ -358,9 +381,10 @@ SQL
       trap 'rm -f "$tmp"' EXIT
       chmod 0660 "$tmp"
 
-      jq --argjson folders "$folders" --argjson info "$info" '
+      jq --argjson folders "$folders" --argjson info "$info" --arg jellyfinKey "$key" '
         .jellyfin.serverId = ($info.Id // .jellyfin.serverId)
         | .jellyfin.name = ($info.ServerName // .jellyfin.name)
+        | .jellyfin.apiKey = $jellyfinKey
         | ([ ($folders.Items // [])[]
              | select(.Type == "CollectionFolder")
              | select(.CollectionType as $type | (["music","books","musicvideos","homevideos","boxsets"] | index($type)) == null)
@@ -386,7 +410,10 @@ SQL
       Group = lib.mkForce "seerr";
       StateDirectory = lib.mkForce "seerr";
       StateDirectoryMode = "0750";
-      LoadCredential = [ "jellyfin_api_key:${secretPath "jellyfin-api-key"}" ];
+      LoadCredential = [
+        "jellyfin_api_key:${secretPath "jellyfin-api-key"}"
+        "seerr_settings:/run/seerr-settings.seed.json"
+      ];
     };
   };
 
